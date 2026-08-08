@@ -1,3 +1,6 @@
+[Language]
+Information=フィルタ分離 v1.10- by Garech
+
 [SplitFilters.aux2]
 ; Plugin information
 フィルタ分離=Split Filters
@@ -17,7 +20,7 @@
 フィルタ結合に失敗しました。元オブジェクトを復旧しました。=Failed to merge filters. Restored source object.
 
 ; GUI
-フィルタ分離=Split Filters
+; フィルタ分離
 フィルタ分離（グループ制御）=Split Filters (Group Control)
 フィルタ分離（画像合成）=Split Filters (Image Composite)
 基本効果分離=Split Basic Effects

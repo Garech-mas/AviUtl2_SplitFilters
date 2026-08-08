@@ -283,10 +283,7 @@ static std::string build_target_alias_group(const std::string alias, int index) 
 	auto objs = parse_objects(alias);
 	if (objs.empty()) return "";
 
-	int start = calc_start_index(objs);
-
-	// 再構築 [Object.index]～[Object.n]
-	return rebuild_alias(objs, start, index);
+	return rebuild_alias(objs, 0, index);
 }
 
 
@@ -315,7 +312,7 @@ OBJECT_HANDLE try_create_group(
 		if (o) return o;
 	}
 
-	// 上記がdifferent effect typeで作成できなかったら、グループ制御(音声) を作る
+	// 上記が作成できなかったら、グループ制御(音声) を作る
 	{
 		std::string a = header + std::string(GROUP_AUDIO_OBJ0) + obj1;
 		auto o = edit->create_object_from_alias(a.c_str(), layer, start, length);
@@ -376,6 +373,137 @@ std::string build_source_alias(const std::string alias) {
 	return header + rebuild_alias(filtered_objs, 0, 0);
 }
 
+/// alias を解析して action/effect に基づいて分離対象を決め、
+/// 元オブジェクト用エイリアスと分離対象エイリアスを出力する。
+bool split_alias_by_action(
+	const std::string& alias,
+	LPCWSTR effect,
+	int action,
+	std::string& out_src_alias,
+	std::string& out_target_alias
+)
+{
+	out_src_alias.clear();
+	out_target_alias.clear();
+
+	const auto objs = parse_objects(alias);
+	if (objs.empty()) return false;
+
+	int start_idx = calc_start_index(objs);
+	if (start_idx >= (int)objs.size()) return false;
+
+	// effect (wide) -> UTF-8
+	std::string effect_utf8;
+	if (effect) {
+		int sz = WideCharToMultiByte(CP_UTF8, 0, effect, -1, nullptr, 0, nullptr, nullptr);
+		if (sz > 0) {
+			std::vector<char> buf(sz);
+			WideCharToMultiByte(CP_UTF8, 0, effect, -1, buf.data(), sz, nullptr, nullptr);
+			effect_utf8 = std::string(buf.data());
+		}
+	}
+
+	std::vector<ObjSec> src_objs;
+	std::vector<ObjSec> target_objs;
+
+	for (int i = 0; i < start_idx && i < (int)objs.size(); ++i) src_objs.push_back(objs[i]);
+
+    // effect_utf8 may contain a suffix like ":1" indicating the n'th occurrence
+	std::string effect_base;
+	int effect_index = -1; // -1 = unspecified (match first/any), 0-based index when specified via ":n"
+	if (!effect_utf8.empty()) {
+		// parse trailing :number suffix
+		size_t pos_colon = effect_utf8.rfind(':');
+		if (pos_colon != std::string::npos && pos_colon + 1 < effect_utf8.size()) {
+			bool all_digits = true;
+			for (size_t k = pos_colon + 1; k < effect_utf8.size(); ++k) {
+				if (!std::isdigit(static_cast<unsigned char>(effect_utf8[k]))) { all_digits = false; break; }
+			}
+			if (all_digits) {
+				// parse index
+				try {
+					effect_index = std::stoi(effect_utf8.substr(pos_colon + 1));
+					effect_base = effect_utf8.substr(0, pos_colon);
+				} catch (...) {
+					effect_base = effect_utf8;
+					effect_index = -1;
+				}
+			}
+			else {
+				effect_base = effect_utf8;
+			}
+		}
+		else {
+			effect_base = effect_utf8;
+		}
+	}
+
+	int named_pos = -1;
+	if ((action == ACT_BEFORE || action == ACT_AFTER) && !effect_base.empty()) {
+		int occ = 0;
+		for (int j = start_idx; j < (int)objs.size(); ++j) {
+			if (objs[j].effect_name == effect_base) {
+				if (effect_index >= 0) {
+					if (occ == effect_index) { named_pos = j; break; }
+					occ++;
+				}
+				else {
+					named_pos = j; break;
+				}
+			}
+		}
+	}
+
+    bool head_moved = false;
+	// occurrence counter used when matching a specific occurrence for ACT_THIS
+	int occ_counter = 0;
+	for (int i = start_idx; i < (int)objs.size(); ++i) {
+		bool move = false;
+		if (action == ACT_ALL) move = true;
+		else if (action == ACT_THIS) {
+            if (!effect_base.empty()) {
+				if (objs[i].effect_name == effect_base) {
+					if (effect_index >= 0) {
+						if (occ_counter == effect_index) move = true;
+						occ_counter++;
+					}
+					else {
+						// no index specified: treat as first occurrence only
+						if (occ_counter == 0) move = true;
+						occ_counter++;
+					}
+				}
+			}
+		}
+		else if (action == ACT_BEFORE) {
+			if (named_pos != -1 && i <= named_pos) move = true; // include specified itself
+		}
+		else if (action == ACT_AFTER) {
+			if (named_pos != -1 && i >= named_pos) move = true; // include specified itself
+		}
+		else if (action == ACT_HEAD) {
+			// 先頭フィルタのみ移動（1 件だけ）
+			if (!head_moved && i == start_idx) { move = true; head_moved = true; }
+		}
+
+		if (move) target_objs.push_back(objs[i]);
+		else src_objs.push_back(objs[i]);
+	}
+
+	if (target_objs.empty()) return false;
+
+	std::string header = extract_object_header(alias);
+	if (!objs.empty() && objs[0].effect_name == "フィルタオブジェクト") {
+		out_target_alias = header + std::string(FILTER_OBJECT_OBJ0) + rebuild_alias(target_objs, 0, 1);
+	}
+	else {
+		out_target_alias = header + rebuild_alias(target_objs, 0, 0);
+	}
+
+	out_src_alias = header + rebuild_alias(src_objs, 0, 0);
+	return true;
+}
+
 
 /// 指定範囲に被らない最初のレイヤーを返す
 /// @param edit 編集セクションハンドル
@@ -392,7 +520,6 @@ int find_available_layer(EDIT_SECTION* edit, int start_layer, int start_frame, i
 		}
 		auto lf = edit->get_object_layer_frame(obj);
 		// 重複判定: 範囲が交差するなら不可
-		// 交差しない条件: (lf.end <= start_frame) || (lf.start >= end_frame)
 		if (lf.end < start_frame || lf.start > end_frame) {
 			return layer;
 		}
@@ -500,6 +627,11 @@ const std::vector<BasicEffectDef> BASIC_EFFECT_DEFS = {
 		{ u8"透明度",	 u8"透明度", "0.00" },
 	}, nullptr, nullptr},
 };
+
+// 動的に列挙されるエフェクト名リストの定義
+// RegisterPlugin 内で edit_handle->enum_effect_name を呼び出して初期化されます。
+std::vector<std::string> OUTPUT_SECTION_LIST;
+std::vector<std::string> NON_OUTPUT_SECTION_OBJECT_LIST;
 
 
 /// 基本効果のフィルタ群を生成する

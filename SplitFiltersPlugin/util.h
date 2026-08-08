@@ -6,6 +6,22 @@
 #include <string>
 #include <unordered_map>
 
+// item menu action codes (shared)
+enum ItemActionCode : int {
+	ACT_ALL = 0,
+	ACT_THIS,
+ ACT_HEAD,
+	ACT_BEFORE,
+	ACT_AFTER
+};
+
+enum ItemGroup : int {
+	G_SPLIT = 0,
+	G_GROUP,
+	G_COMP,
+	G_MERGE
+};
+
 // --- 定数/マクロ（エイリアス解析に必要なもの） ---
 static const char* GROUP_OBJ0 = u8R"(
 [Object.0]
@@ -56,24 +72,10 @@ effect.name=グループ制御(音声)
 対象レイヤー数=1
 )";
 
-static const char* OUTPUT_SECTION_LIST[] = {
-	u8"標準描画",
-	u8"音声再生",
-	u8"映像再生",
-	u8"基本出力",
-	u8"パーティクル出力",
-	u8"仮想バッファ出力",
-};
-
-static const char* NON_OUTPUT_SECTION_OBJECT_LIST[] = {
-	u8"フィルタオブジェクト",
-	u8"部分フィルタ",
-	u8"グループ制御",
-	u8"グループ制御(音声)",
-	u8"カメラ制御",
-	u8"時間制御(オブジェクト)",
-	u8"シーンチェンジ",
-};
+// 動的に列挙して利用するエフェクト名リスト
+// プラグイン登録時に `edit_handle->enum_effect_name` を使って初期化します。
+extern std::vector<std::string> OUTPUT_SECTION_LIST;                // EFFECT_TYPE_OUTPUT に該当するエフェクト名
+extern std::vector<std::string> NON_OUTPUT_SECTION_OBJECT_LIST;     // EFFECT_TYPE_CONTROL に該当するエフェクト名
 
 /// オブジェクトが被っているときに再試行する回数の上限
 const int SAFE_LAYER_LIMIT = 1000;
@@ -135,3 +137,19 @@ OBJECT_HANDLE try_create_composite(
 	const std::string& alias,
 	int layer, int start, int length);
 int find_available_layer(EDIT_SECTION* edit, int start_layer, int start_frame, int end_frame);
+
+/// alias を解析して action/effect に基づいて分離対象を決め、
+/// 元オブジェクト用エイリアスと分離先エイリアスを出力する。
+/// @param alias 元オブジェクトのエイリアス文字列
+/// @param effect 指定エフェクト名（ワイド文字列）。nullptr の場合は未指定
+/// @param action ACT_ALL/ACT_THIS/ACT_BEFORE/ACT_AFTER
+/// @param out_src_alias 元オブジェクト用に再構築したエイリアス（出力）
+/// @param out_target_alias 分離して作成するエイリアス（出力）
+/// @return 分離対象が存在すれば true
+bool split_alias_by_action(
+	const std::string& alias,
+	LPCWSTR effect,
+	int action,
+	std::string& out_src_alias,
+	std::string& out_target_alias
+);
