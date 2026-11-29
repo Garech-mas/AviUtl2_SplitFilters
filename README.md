@@ -4,9 +4,10 @@
 ## 導入方法（自動・おすすめ）
 https://aviutl2-catalog-badge.sevenc7c.workers.dev/package/Garech.SplitFilters
 
-上記のリンクにアクセスした後、「インストール」ボタンからダウンロード・インストールできます。
+上記のリンクにアクセスするとAviUtl2 カタログでの当プラグイン紹介ページを開けます。<br>
+画面右下辺りの`インストール`ボタンからダウンロード・インストールできます。
 
-> [!INFO]
+> [!NOTE]
 > [AviUtl2 カタログ](https://github.com/Neosku/aviutl2-catalog/releases/latest) をインストールしている必要があります。
 
 ## 導入方法（手動）
