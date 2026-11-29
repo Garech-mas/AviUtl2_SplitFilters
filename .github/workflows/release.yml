@@ -13,64 +13,38 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          submodules: true
+          targets: x86_64-pc-windows-msvc
 
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v2
+      - name: Test
+        run: cargo test --locked
 
-      - name: Build Release
-        run: |
-          msbuild SplitFiltersPlugin.sln /p:Configuration=Release /p:Platform=x64
+      - name: Lint
+        run: cargo clippy --locked -- -D warnings
+
+      - name: Build release
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
       - name: Prepare package
-        run: |
-          mkdir dist
-          copy x64\Release\SplitFilters.aux2 dist\
-          copy README.md dist\README.txt
-          copy SplitFiltersPlugin\English.SplitFilters.aul2 dist\English.SplitFilters.aul2
-
-      - name: Create ZIP
-        run: |
-          powershell Compress-Archive `
-            dist\SplitFilters.aux2,dist\README.txt,dist\English.SplitFilters.aul2 `
-            SplitFilters-${{ github.ref_name }}.zip
-
-      - name: Generate release body from README
-        id: gen_body
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}"
-          $readme  = Get-Content README.md -Raw
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\aviutl2_splitfilters.dll dist\aviutl2_splitfilters.aux2
+          Copy-Item English.SplitFilters.aul2 dist\English.SplitFilters.aul2
+          Copy-Item README.md dist\README.txt
+          Compress-Archive -Path dist\* -DestinationPath "AviUtl2_SplitFilters-${{ github.ref_name }}.zip" -Force
 
-          $pattern = "(?s)### $version.*?(?=### v|\z)"
-          $match = [regex]::Match($readme, $pattern)
-
-          if (-not $match.Success) {
-            Write-Error "Release notes for $version not found in README.md"
-          }
-
-          $bodyLines = @(
-            $match.Value
-            ""
-            "---"
-            "下記の「SplitFilters-$version.zip」よりプラグインをダウンロードできます。"
-            ""
-            "※必ず[最新バージョンのAviUtl2](https://spring-fragrance.mints.ne.jp/aviutl/)を導入してください。（【★確認VER】で正常動作を確認しています。）"
-            "**【★確認VER-1】 以前ではプラグインが認識されない・使用できない場合があります。**"
-          )
-
-          $body = $bodyLines -join "`n"
-
-          "body<<EOF" >> $env:GITHUB_OUTPUT
-          $body >> $env:GITHUB_OUTPUT
-          "EOF" >> $env:GITHUB_OUTPUT
-      
-      - name: Create GitHub Release (draft)
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           name: フィルタ分離 ${{ github.ref_name }}
           draft: true
-          body: ${{ steps.gen_body.outputs.body }}
-          files: SplitFilters-${{ github.ref_name }}.zip
+          body: |
+            Rust版フィルタ分離プラグイン ${{ github.ref_name }}。
+
+            AviUtl2 2.1.20以降が必要です。ZIP内の `aviutl2_splitfilters.aux2` をAviUtl2のプレビュー画面へドラッグ＆ドロップして導入してください。
+          files: AviUtl2_SplitFilters-${{ github.ref_name }}.zip

@@ -1,0 +1,13 @@
+[package]
+name = "aviutl2_splitfilters"
+version = "2.0.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+aviutl2 = { version = "=0.56.0", default-features = false, features = ["filter", "generic", "aviutl2-alias", "wrap_log"] }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"

@@ -1,0 +1,81 @@
+version = 2
+
+[project]
+name = "SplitFilters"
+version = "2.0.0"
+authors = ["Garech"]
+
+[astra.run]
+release = "dev"
+
+# Rustプラグインのコンパイル
+[tasks.compile]
+run = "cargo build --release"
+
+# DLLを SplitFilters.aux2 という名前でコピー
+[tasks.rename]
+shell = "powershell"
+run = """
+New-Item -ItemType Directory -Force -Path "${{ BUILD_DIR }}/${{ BUILD_TYPE }}" | Out-Null
+Copy-Item -LiteralPath "target/release/aviutl2_splitfilters.dll" -Destination "${{ BUILD_DIR }}/${{ BUILD_TYPE }}/SplitFilters.aux2" -Force
+"""
+
+# README.md を README.txt という名前でコピー
+[tasks.copy_readme]
+shell = "powershell"
+run = """
+New-Item -ItemType Directory -Force -Path "${{ BUILD_DIR }}/${{ BUILD_TYPE }}" | Out-Null
+Copy-Item -LiteralPath "README.md" -Destination "${{ BUILD_DIR }}/${{ BUILD_TYPE }}/README.txt" -Force
+"""
+
+# Astraのビルド構成
+[builds.plugin]
+depends = ["compile", "rename"]
+artifacts = ["${{ BUILD_DIR }}/${{ BUILD_TYPE }}/SplitFilters.aux2"]
+
+# 翻訳ファイルのビルド（変数を置き換える）
+[builds.language]
+name = "English.SplitFilters"
+suffix = ".aul2"
+targets = { path = "i18n/English.SplitFilters.aul2" }
+
+# README.txt の生成
+[builds.readme]
+depends = ["copy_readme"]
+artifacts = ["${{ BUILD_DIR }}/${{ BUILD_TYPE }}/README.txt"]
+
+# 配布設定（すべてZIP直下）
+[releases.main]
+depends = ["build:plugin", "build:language", "build:readme"]
+
+[releases.main.package]
+filename = "SplitFilters.zip"
+
+# SplitFilters.aux2
+[[releases.main.package.contents]]
+dir = "./"
+sources = "build:plugin"
+
+# English.SplitFilters.aul2
+[[releases.main.package.contents]]
+dir = "./"
+sources = "build:language"
+
+# README.txt
+[[releases.main.package.contents]]
+dir = "./"
+sources = "build:readme"
+
+# astra run 用の配置設定
+[releases.dev]
+depends = ["build:plugin", "build:language"]
+
+[releases.dev.package]
+
+[[releases.dev.package.contents]]
+dir = "Plugin"
+sources = "build:plugin"
+
+[[releases.dev.package.contents]]
+dir = "Language"
+sources = "build:language"

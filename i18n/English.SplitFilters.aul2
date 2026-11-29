@@ -1,0 +1,61 @@
+[Language]
+Information=Split Filters / フィルタ分離 ${{PROJECT_VERSION}} by Garech
+
+[SplitFilters.aux2]
+フィルタ分離の結果: 成功 {} 件、スキップ {} 件、失敗 {} 件=Split Filters: {} succeeded, {} skipped, {} failed
+警告 {} 件={} warnings
+フィルタ分離の処理に失敗しました: =Split Filters failed: 
+フィルタ分離 v{} by Garech=Split Filters v{} by Garech
+フィルタ分離をスキップしました: {}=Skipped splitting filters: {}
+フィルタ分離に失敗しました: {}=Failed to split filters: {}
+エフェクト位置が不正です=The effect position is invalid.
+オブジェクトのフレーム範囲が不正です=The object's frame range is invalid.
+レイヤー番号が上限です=The layer number is out of range.
+分離先として使用できるレイヤーがありません=No layer is available for the split destination.
+直上と直下の両方に空きがありません=There is no free space immediately above or below.
+出力先に対応しないフィルタです: {}=The filter is not supported by the selected destination: {}
+基本効果の分離元となる標準描画またはグループ制御がありません=No Standard Drawing or Group Control effect is available as the source for basic effect splitting.
+出力項目の位置が不正です=The output item position is invalid.
+分離する基本効果がありません=There are no basic effects to split.
+選択フィルタの分離により適用順が変わる可能性があります=Splitting the selected filters may change their application order.
+グループ制御(音声)で分離先を作成しました=Created the destination using Group Control (Audio).
+{} 個のフィルタをレイヤー {} に分離しました=Split {} filter(s) to layer {}.
+基本効果分離をスキップしました: {}=Skipped splitting basic effects: {}
+基本効果分離に失敗しました: {}=Failed to split basic effects: {}
+基本効果 {} を追加できません: {}=Could not add basic effect {}: {}
+{}が未導入のため分離できません={} is not installed; cannot split it.
+{}の設定項目{}がありません=Effect {} has no setting {}.
+{}の値{}を設定できません: {}=Effect {}: could not set value {}: {}
+{}を挿入位置へ移動できません: {}=Could not move {} to the insertion position: {}
+; 追加したエフェクトを削除できませんでした: {}=; Could not delete the added effect: {}
+結合元を解析できません: {}=Could not inspect the merge source: {}
+結合先候補を解析できません: {}=Could not inspect a merge target candidate: {}
+結合対象を選択できません: {}=Could not select the merge target: {}
+結合先のオブジェクトがありません=No merge target object.
+結合先のメディア種別に対応しないフィルタです: {}=The filter is incompatible with the media type of the merge target: {}
+結合元のエフェクトハンドルを取得できません: {}=Could not get the effect handles for the merge source: {}
+結合対象のエフェクトハンドルが不正です=The effect handles for the merge target are invalid.
+中間点の区間数が異なる結合: 結合元({}レイヤー、{}フレーム、{}) {} 区間、結合先({}レイヤー、{}フレーム、{}) {} 区間=Merge with different numbers of keyframe sections: source (layer {}, frame {}, {}) has {} section(s); target (layer {}, frame {}, {}) has {} section(s).
+結合計画を作成できません: {}=Could not create the merge plan: {}
+結合先の仮配置レイヤーがありません=No temporary layer is available for the merge target.
+対象のオブジェクトがありません=No target object.
+トラックバー単位の処理対象を特定できません=Could not identify the trackbar operation target.
+{} 件の操作に失敗しました={} operation(s) failed.
+警告音を再生できませんでした=Could not play the warning sound.
+このプラットフォームでは警告音を再生できません=Warning sound is unavailable on this platform.
+
+[Menu]
+フィルタ分離=Split Filters
+フィルタ分離（グループ制御）=Split Filters (Group Control)
+フィルタ分離（画像合成）=Split Filters (Image Composite)
+基本効果分離=Split Basic Effects
+このトラックバーのみ基本効果分離=Split This Trackbar Only
+上のオブジェクトへフィルタ結合=Merge Filters into the Object Above
+上のオブジェクトへ先頭フィルタを結合=Merge first Filter into the Object Above
+このフィルタのみ分離=Split This Filter Only
+このフィルタ以上を分離=Split This Filter and Above
+このフィルタ以下を分離=Split This Filter and Below
+フィルタ結合=Merge Filters
+このフィルタのみ結合=Merge This Filter Only
+このフィルタ以上を結合=Merge This Filter and Above
+このフィルタ以下を結合=Merge This Filter and Below

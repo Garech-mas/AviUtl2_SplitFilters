@@ -1,0 +1,4 @@
+[tools]
+"github:EmbarkStudios/cargo-about" = { version = "latest" }
+"cargo:cargo-edit" = "latest"
+"github:korarei/AviUtl2_Astra" = "latest"
