@@ -39,35 +39,70 @@ enum ProcessError {
     Critical(String),
 }
 
+impl ProcessError {
+    /// anyhow のエラーをそのまま理由文字列にする変換はここに一本化する。
+    /// 以前は同じ map_err クロージャが pipeline.rs 内に16回以上重複していた。
+    fn skipped(error: anyhow::Error) -> Self {
+        Self::Skipped(format!("{error:#}"))
+    }
+
+    fn critical(error: anyhow::Error) -> Self {
+        Self::Critical(format!("{error:#}"))
+    }
+}
+
+/// Skipped / Failed / Critical の集計とログ出力を共通化する。
+/// 戻り値が true のときは Critical なので呼び出し側はループを中断する。
+fn record_error(summary: &mut Summary, label: &str, error: ProcessError) -> bool {
+    match error {
+        ProcessError::Skipped(reason) => {
+            summary.skipped += 1;
+            tracing::warn!(
+                "{}",
+                crate::report::translate_format(
+                    &format!("{label}をスキップしました: {{}}"),
+                    &[aviutl2::config::translate(&reason)],
+                )
+            );
+            false
+        }
+        ProcessError::Failed(reason) => {
+            summary.failed += 1;
+            tracing::error!(
+                "{}",
+                crate::report::translate_format(
+                    &format!("{label}に失敗しました: {{}}"),
+                    &[aviutl2::config::translate(&reason)],
+                )
+            );
+            false
+        }
+        ProcessError::Critical(reason) => {
+            summary.failed += 1;
+            summary.critical = Some(reason);
+            true
+        }
+    }
+}
+
+/// execute_merge の「失敗を加算して critical を記録し、サマリを出して終了」を共通化する。
+/// 以前は同じ5行のブロックが execute_merge 内に8回重複していた。
+fn abort_merge(mut summary: Summary, failed: usize, critical: String) -> Summary {
+    summary.failed += failed;
+    summary.critical = Some(critical);
+    crate::report::log_summary(&summary);
+    summary
+}
+
 pub fn execute<P: EditorPort>(port: &P, objects: &[P::Object], request: &Request) -> Summary {
     let mut summary = Summary::default();
     for &object in objects {
         match process_one(port, object, request) {
             Ok(()) => summary.succeeded += 1,
-            Err(ProcessError::Skipped(reason)) => {
-                summary.skipped += 1;
-                tracing::warn!(
-                    "{}",
-                    crate::report::translate_format(
-                        "フィルタ分離をスキップしました: {}",
-                        &[aviutl2::config::translate(&reason)],
-                    )
-                );
-            }
-            Err(ProcessError::Failed(reason)) => {
-                summary.failed += 1;
-                tracing::error!(
-                    "{}",
-                    crate::report::translate_format(
-                        "フィルタ分離に失敗しました: {}",
-                        &[aviutl2::config::translate(&reason)],
-                    )
-                );
-            }
-            Err(ProcessError::Critical(reason)) => {
-                summary.failed += 1;
-                summary.critical = Some(reason);
-                break;
+            Err(error) => {
+                if record_error(&mut summary, "フィルタ分離", error) {
+                    break;
+                }
             }
         }
     }
@@ -80,38 +115,70 @@ fn process_one<P: EditorPort>(
     object: P::Object,
     request: &Request,
 ) -> Result<(), ProcessError> {
-    let snapshot = port
-        .inspect(object)
-        .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
+    let (snapshot, effect_handles) = port
+        .inspect_with_effects(object)
+        .map_err(ProcessError::skipped)?;
     let selection = scope::resolve(
         &snapshot,
         &request.scope,
         request.anchor.as_ref(),
         Purpose::Separate,
     )
-    .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
-    if request.destination != Destination::ImageComposite
-        && let Some((video_selection, audio_selection)) =
-            partition_media_selection(&snapshot, &selection)
+    .map_err(ProcessError::skipped)?;
+    if request.destination == Destination::ImageComposite {
+        // 画像合成では映像対応フィルタだけを分離し、音声フィルタは元オブジェクトに残す。
+        let video_selection = video_filter_selection(&snapshot, &selection);
+        if video_selection.0.is_empty() {
+            return Err(ProcessError::Skipped(
+                "画像合成に分離できる映像フィルタがありません".into(),
+            ));
+        }
+        return process_one_with_selection(
+            port,
+            object,
+            request,
+            video_selection,
+            snapshot,
+            effect_handles,
+        );
+    }
+
+    if let Some((video_selection, audio_selection)) =
+        partition_media_selection(&snapshot, &selection)
     {
-        let audio_indices = audio_selection
-            .0
-            .iter()
-            .map(|&index| {
-                index
-                    - video_selection
-                        .0
-                        .iter()
-                        .filter(|&&video_index| video_index < index)
-                        .count()
-            })
-            .collect();
-        process_one_with_selection(port, object, request, video_selection)?;
+        if request.destination == Destination::GroupControl {
+            return process_dual_media_group_controls(
+                port,
+                object,
+                request,
+                snapshot,
+                effect_handles,
+                video_selection,
+                audio_selection,
+            );
+        }
+
+        let audio_indices = remap_indices_after_removal(&audio_selection.0, &video_selection.0);
+        process_one_with_selection(
+            port,
+            object,
+            request,
+            video_selection,
+            snapshot,
+            effect_handles,
+        )?;
+        let (snapshot, effect_handles) = port.inspect_with_effects(object).map_err(|error| {
+            ProcessError::Critical(format!(
+                "映像フィルタを分離しましたが、音声フィルタ分離前の再解析に失敗しました: {error:#}"
+            ))
+        })?;
         return process_one_with_selection(
             port,
             object,
             request,
             crate::core::model::Selection(audio_indices),
+            snapshot,
+            effect_handles,
         )
         .map_err(|error| {
             ProcessError::Critical(format!(
@@ -120,7 +187,161 @@ fn process_one<P: EditorPort>(
         });
     }
 
-    process_one_with_selection(port, object, request, selection)
+    process_one_with_selection(port, object, request, selection, snapshot, effect_handles)
+}
+
+fn dual_group_control_layer_candidates(layer: usize) -> Vec<(usize, usize, usize)> {
+    (0..=2)
+        .filter_map(|source_offset| {
+            let source_layer = layer.checked_add(source_offset)?;
+            let video_layer = source_layer.checked_sub(1)?;
+            let audio_layer = source_layer.checked_sub(2)?;
+            Some((audio_layer, video_layer, source_layer))
+        })
+        .collect()
+}
+
+fn video_filter_selection(
+    snapshot: &ObjectSnapshot,
+    selection: &crate::core::model::Selection,
+) -> crate::core::model::Selection {
+    crate::core::model::Selection(
+        selection
+            .0
+            .iter()
+            .copied()
+            .filter(|&index| {
+                snapshot
+                    .effects
+                    .get(index)
+                    .is_some_and(|effect| effect.flags.video)
+            })
+            .collect(),
+    )
+}
+
+fn remap_indices_after_removal(indices: &[usize], removed: &[usize]) -> Vec<usize> {
+    indices
+        .iter()
+        .map(|&index| index - removed.iter().filter(|&&removed_index| removed_index < index).count())
+        .collect()
+}
+
+fn process_dual_media_group_controls<P: EditorPort>(
+    port: &P,
+    object: P::Object,
+    request: &Request,
+    snapshot: ObjectSnapshot,
+    effect_handles: Vec<P::Effect>,
+    video_selection: crate::core::model::Selection,
+    audio_selection: crate::core::model::Selection,
+) -> Result<(), ProcessError> {
+    let range = destination::valid_frame_range(&snapshot)
+        .map_err(ProcessError::skipped)?;
+    // 音声・映像グループ制御を連続した2レイヤーに置き、元オブジェクトをその直下に配置する。
+    // 元の位置から0～2レイヤー下へ押し出す候補を順に確認する。
+    let mut placement = None;
+    for (audio_layer, video_layer, source_layer) in
+        dual_group_control_layer_candidates(snapshot.layer)
+    {
+        let audio_free = port
+            .is_layer_free(audio_layer, range, Some(object))
+            .map_err(ProcessError::skipped)?;
+        if !audio_free {
+            continue;
+        }
+        let video_free = port
+            .is_layer_free(video_layer, range, Some(object))
+            .map_err(ProcessError::skipped)?;
+        if !video_free {
+            continue;
+        }
+        let source_free = source_layer == snapshot.layer
+            || port
+                .is_layer_free(source_layer, range, Some(object))
+                .map_err(ProcessError::skipped)?;
+        if !source_free {
+            continue;
+        }
+        placement = Some((audio_layer, video_layer, source_layer));
+        break;
+    }
+
+    let (audio_layer, video_layer, source_layer) = placement.ok_or_else(|| {
+        ProcessError::Skipped(
+            "グループ制御2つと元オブジェクトを連続して配置できるレイヤーがありません".into(),
+        )
+    })?;
+    if source_layer != snapshot.layer {
+        move_object_to_layer(port, object, &snapshot, source_layer)?;
+    }
+
+    let video_indices_after_audio =
+        remap_indices_after_removal(&video_selection.0, &audio_selection.0);
+
+    // 音声グループ制御を先に作成し、その下に通常のグループ制御を作成する。
+    let original_snapshot = snapshot.clone();
+    let mut current_snapshot = snapshot;
+    current_snapshot.layer = source_layer;
+    let current_handles = effect_handles;
+    let restore_snapshot = current_snapshot.clone();
+    if let Err(error) = process_one_with_selection_at(
+        port,
+        object,
+        request,
+        crate::core::model::Selection(audio_selection.0.clone()),
+        current_snapshot,
+        current_handles,
+        SeparateOptions::at_layer(audio_layer, 2),
+    ) {
+        match error {
+            error @ (ProcessError::Skipped(_) | ProcessError::Failed(_)) => {
+                if source_layer != original_snapshot.layer
+                    && let Err(restore_error) = move_object_to_layer(
+                        port,
+                        object,
+                        &restore_snapshot,
+                        original_snapshot.layer,
+                    )
+                {
+                    return Err(ProcessError::Critical(format!(
+                        "音声グループ制御の作成に失敗し、元オブジェクトの位置も復元できません。Undoしてください。処理エラー: {error}; 復元エラー: {restore_error}"
+                    )));
+                }
+                return Err(error);
+            }
+            ProcessError::Critical(reason) => return Err(ProcessError::Critical(reason)),
+        }
+    }
+
+    let (current_snapshot, current_handles) = port
+        .inspect_with_effects(object)
+        .map_err(|error| ProcessError::Critical(format!("音声分離後に元オブジェクトを再解析できません。Undoしてください: {error:#}")))?;
+    let video_indices = video_indices_after_audio;
+    process_one_with_selection_at(
+        port,
+        object,
+        request,
+        crate::core::model::Selection(video_indices),
+        current_snapshot,
+        current_handles,
+        SeparateOptions::at_layer(video_layer, 1),
+    )
+    .map_err(|error| ProcessError::Critical(format!(
+        "音声グループ制御を作成しましたが、映像グループ制御の作成に失敗しました。Undoで今回の操作を戻してください。原因: {error}"
+    )))
+}
+
+fn move_object_to_layer<P: EditorPort>(
+    port: &P,
+    object: P::Object,
+    snapshot: &ObjectSnapshot,
+    target_layer: usize,
+) -> Result<(), ProcessError> {
+    port.move_object(object, target_layer, snapshot.start)
+        .map_err(|error| {
+            ProcessError::Failed(format!("元オブジェクトを指定レイヤーへ移動できません: {error:#}"))
+        })
 }
 
 fn partition_media_selection(
@@ -131,7 +352,7 @@ fn partition_media_selection(
     let mut audio = Vec::new();
     for &index in &selection.0 {
         let effect = snapshot.effects.get(index)?;
-        match (effect.supports_video, effect.supports_audio) {
+        match (effect.flags.video, effect.flags.audio) {
             (true, false) => video.push(index),
             (false, true) => audio.push(index),
             _ => return None,
@@ -143,17 +364,73 @@ fn partition_media_selection(
     ))
 }
 
+/// process_one_with_selection_at の配置指定。
+/// 以前は (レイヤー, 元オブジェクトを下へずらすか) の素のタプルで、
+/// 各要素の意味が呼び出し側から読み取れなかった。
+#[derive(Debug, Clone, Copy)]
+struct PlacementOverride {
+    layer: usize,
+    move_source_down: bool,
+}
+
+/// process_one_with_selection_at の追加オプション。
+/// 引数が8個に膨らんでいたため、配置指定と音声グループ制御の対象レイヤー数を束ねた。
+#[derive(Debug, Clone, Copy)]
+struct SeparateOptions {
+    placement_override: Option<PlacementOverride>,
+    audio_group_target_layers: usize,
+}
+
+impl SeparateOptions {
+    const DEFAULT: Self = Self {
+        placement_override: None,
+        audio_group_target_layers: 1,
+    };
+
+    fn at_layer(layer: usize, audio_group_target_layers: usize) -> Self {
+        Self {
+            placement_override: Some(PlacementOverride {
+                layer,
+                move_source_down: false,
+            }),
+            audio_group_target_layers,
+        }
+    }
+}
+
 fn process_one_with_selection<P: EditorPort>(
     port: &P,
     object: P::Object,
     request: &Request,
     selection: crate::core::model::Selection,
+    snapshot: ObjectSnapshot,
+    effect_handles: Vec<P::Effect>,
 ) -> Result<(), ProcessError> {
-    let snapshot = port
-        .inspect(object)
-        .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
-    let split = alias::plan_split(&snapshot, &selection)
-        .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
+    process_one_with_selection_at(
+        port,
+        object,
+        request,
+        selection,
+        snapshot,
+        effect_handles,
+        SeparateOptions::DEFAULT,
+    )
+}
+
+fn process_one_with_selection_at<P: EditorPort>(
+    port: &P,
+    object: P::Object,
+    request: &Request,
+    selection: crate::core::model::Selection,
+    snapshot: ObjectSnapshot,
+    effect_handles: Vec<P::Effect>,
+    options: SeparateOptions,
+) -> Result<(), ProcessError> {
+    // エイリアスの解析はここで1回だけ行い、分割計画・分離先構築・音声用構築で共有する。
+    // 以前は plan_split / split_alias / group_control_audio_alias がそれぞれ再解析していた。
+    let parsed_alias = alias::parse(&snapshot.alias).map_err(ProcessError::skipped)?;
+    let split = alias::plan_split_parsed(&snapshot, &selection, parsed_alias.clone())
+        .map_err(ProcessError::skipped)?;
     let selected_entries = selection
         .0
         .iter()
@@ -165,17 +442,15 @@ fn process_one_with_selection<P: EditorPort>(
                 .ok_or_else(|| ProcessError::Skipped("エフェクト位置が不正です".into()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if !selection_is_suffix(&selection.0, snapshot.effects.len()) {
-        tracing::info!(
-            "{}",
-            aviutl2::config::translate("選択フィルタの分離により適用順が変わる可能性があります")
-        );
-    }
     destination::validate_media_support(request.destination, &selected_entries, &snapshot)
-        .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
-    let target_alias =
-        destination::split_alias(request.destination, &snapshot, &split.selected_sections)
-            .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
+        .map_err(ProcessError::skipped)?;
+    let normal_alias = destination::split_alias_parsed(
+        request.destination,
+        &snapshot,
+        &split.selected_sections,
+        &parsed_alias,
+    )
+    .map_err(ProcessError::skipped)?;
     let (fixed_names, fixed_count): (Vec<String>, usize) = match request.destination {
         Destination::FilterEffect => (Vec::new(), 0),
         Destination::GroupControl => (vec!["グループ制御".into()], 1),
@@ -187,22 +462,44 @@ fn process_one_with_selection<P: EditorPort>(
     created_names.extend(split.selected_names.iter().cloned());
     let audio_group_alias = if request.destination == Destination::GroupControl {
         Some(
-            destination::group_control_audio_alias(&snapshot, &split.selected_sections)
-                .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?,
+            destination::group_control_audio_alias_parsed(
+                &split.selected_sections,
+                options.audio_group_target_layers,
+                &parsed_alias,
+            )
+            .map_err(ProcessError::skipped)?,
         )
     } else {
         None
     };
+    // 選択フィルタがすべて音声向けなら、最初からグループ制御(音声)で作成する。
+    // 以前は通常のグループ制御で試しに作って失敗してから作り直していた。
+    let audio_first = request.destination == Destination::GroupControl
+        && !selected_entries.is_empty()
+        && selected_entries
+            .iter()
+            .all(|entry| entry.flags.audio && !entry.flags.video);
+    let fallback_name = if audio_first {
+        "グループ制御"
+    } else {
+        "グループ制御(音声)"
+    };
+    let (target_alias, fallback_alias) = if audio_first {
+        created_names[0] = "グループ制御(音声)".into();
+        (
+            audio_group_alias.expect("グループ制御では音声用エイリアスを用意している"),
+            Some(normal_alias),
+        )
+    } else {
+        (normal_alias, audio_group_alias)
+    };
     let range = destination::valid_frame_range(&snapshot)
-        .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
+        .map_err(ProcessError::skipped)?;
     let length = snapshot
         .end
         .checked_sub(snapshot.start)
         .and_then(|length| length.checked_add(1))
         .ok_or_else(|| ProcessError::Skipped("オブジェクトのフレーム範囲が不正です".into()))?;
-    let effect_handles = port
-        .effect_handles(object)
-        .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
     let selected_effects = selection
         .0
         .iter()
@@ -215,7 +512,10 @@ fn process_one_with_selection<P: EditorPort>(
         .collect::<Result<Vec<_>, _>>()?;
 
     let destination_spec = destination::spec(request.destination);
-    let (target_layer, move_source_down) = match destination_spec.placement {
+    let (target_layer, move_source_down) = if let Some(placement) = options.placement_override {
+        (placement.layer, placement.move_source_down)
+    } else {
+        match destination_spec.placement {
         Placement::NearestBelow => {
             let start_layer = snapshot
                 .layer
@@ -223,7 +523,7 @@ fn process_one_with_selection<P: EditorPort>(
                 .ok_or_else(|| ProcessError::Skipped("レイヤー番号が上限です".into()))?;
             let target = port
                 .find_free_layer(start_layer, range)
-                .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?
+                .map_err(ProcessError::skipped)?
                 .ok_or_else(|| {
                     ProcessError::Skipped("分離先として使用できるレイヤーがありません".into())
                 })?;
@@ -234,7 +534,7 @@ fn process_one_with_selection<P: EditorPort>(
             if let Some(above) = above
                 && port
                     .is_layer_free(above, range, Some(object))
-                    .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?
+                    .map_err(ProcessError::skipped)?
             {
                 (above, false)
             } else {
@@ -244,7 +544,7 @@ fn process_one_with_selection<P: EditorPort>(
                     .ok_or_else(|| ProcessError::Skipped("レイヤー番号が上限です".into()))?;
                 if port
                     .is_layer_free(below, range, Some(object))
-                    .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?
+                    .map_err(ProcessError::skipped)?
                 {
                     (snapshot.layer, true)
                 } else {
@@ -254,71 +554,82 @@ fn process_one_with_selection<P: EditorPort>(
                 }
             }
         }
-    };
-
-    let mut unlocked_layers = Vec::new();
-    let layers_to_unlock = if move_source_down {
-        vec![snapshot.layer, snapshot.layer + 1]
-    } else {
-        vec![target_layer]
-    };
-    for layer in layers_to_unlock {
-        let locked = match port.get_layer_lock(layer) {
-            Ok(locked) => locked,
-            Err(error) => {
-                return Err(recover_layer_unlock_failure(
-                    port,
-                    &unlocked_layers,
-                    format!("レイヤーロックを確認できません: {error:#}"),
-                ));
-            }
-        };
-        if locked {
-            if let Err(error) = port.set_layer_lock(layer, false) {
-                return Err(recover_layer_unlock_failure(
-                    port,
-                    &unlocked_layers,
-                    format!("レイヤーロックを解除できません: {error:#}"),
-                ));
-            }
-            unlocked_layers.push((layer, true));
         }
-    }
+    };
 
     if move_source_down
         && let Err(error) = port.move_object(object, snapshot.layer + 1, snapshot.start)
     {
-        return Err(recover_layer_unlock_failure(
-            port,
-            &unlocked_layers,
-            format!("元オブジェクトを移動できません: {error:#}"),
-        ));
+        return Err(ProcessError::Failed(format!(
+            "元オブジェクトを移動できません: {error:#}"
+        )));
     }
 
-    let created = match port.create_from_alias(&target_alias, target_layer, snapshot.start, length)
+    // 配置を自動決定した場合、作成に失敗したら次の空きレイヤーで再試行する。
+    // 一括処理では、同一の編集セクション内で作成した直後のオブジェクトが
+    // レイヤー列挙にまだ反映されず、同じレイヤーを掴んで「オブジェクトの重なり」で
+    // 失敗することがあるため（実機テスト A-1 の NG 対応）。
+    let mut target_layer = target_layer;
+    let mut first_result =
+        port.create_from_alias(&target_alias, target_layer, snapshot.start, length);
+    if first_result.is_err()
+        && options.placement_override.is_none()
+        && destination_spec.placement == Placement::NearestBelow
     {
-        Ok(created) => created,
+        let mut search_from = target_layer;
+        for _ in 0..16 {
+            let Ok(Some(next)) = port.find_free_layer(search_from + 1, range) else {
+                break;
+            };
+            if next <= search_from {
+                break;
+            }
+            search_from = next;
+            match port.create_from_alias(&target_alias, next, snapshot.start, length) {
+                Ok(created) => {
+                    target_layer = next;
+                    first_result = Ok(created);
+                    break;
+                }
+                Err(error) => {
+                    first_result = Err(error);
+                }
+            }
+        }
+    }
+    let created = match first_result
+    {
+        Ok(created) => {
+            if audio_first {
+                tracing::info!(
+                    "{}",
+                    aviutl2::config::translate("グループ制御(音声)で分離先を作成しました")
+                );
+            }
+            created
+        }
         Err(first_error) => {
-            if let Some(audio_alias) = &audio_group_alias {
-                match port.create_from_alias(audio_alias, target_layer, snapshot.start, length) {
+            if let Some(fallback_alias) = &fallback_alias {
+                match port.create_from_alias(fallback_alias, target_layer, snapshot.start, length) {
                     Ok(created) => {
-                        created_names[0] = "グループ制御(音声)".into();
-                        tracing::info!(
-                            "{}",
-                            aviutl2::config::translate("グループ制御(音声)で分離先を作成しました")
-                        );
+                        created_names[0] = fallback_name.into();
+                        if !audio_first {
+                            tracing::info!(
+                                "{}",
+                                aviutl2::config::translate("グループ制御(音声)で分離先を作成しました")
+                            );
+                        }
                         created
                     }
-                    Err(audio_error) => {
+                    Err(fallback_error) => {
                         return Err(recover_destination_creation_failure(
                             port,
                             object,
                             snapshot.layer,
                             snapshot.start,
                             move_source_down,
-                            &unlocked_layers,
                             format!(
-                                "通常のグループ制御と音声グループ制御の作成に失敗しました: {first_error:#}; {audio_error:#}"
+                                "通常のグループ制御と音声グループ制御の作成に失敗しました: {first_error:#}; {fallback_error:#}"
                             ),
                         ));
                     }
@@ -330,108 +641,56 @@ fn process_one_with_selection<P: EditorPort>(
                     snapshot.layer,
                     snapshot.start,
                     move_source_down,
-                    &unlocked_layers,
                     format!("{first_error:#}"),
                 ));
             }
         }
     };
-    if let Err(error) = port.validate_created(created, &created_names) {
-        let restore_error = restore_locks(port, &unlocked_layers).err();
-        return Err(ProcessError::Critical(match restore_error {
-            Some(restore_error) => format!(
-                "分離先の検証とレイヤーロック復元に失敗しました。元のフィルタは残しています。Undoしてください。検証: {error:#}; ロック復元: {restore_error:#}"
-            ),
-            None => format!(
-                "分離先の作成後に検証できません。元のフィルタは残しています。Undoで今回の操作を戻してください。原因: {error:#}"
-            ),
-        }));
-    }
-    if let Err(error) = port.set_object_name(created, None) {
-        let restore_error = restore_locks(port, &unlocked_layers).err();
-        return Err(ProcessError::Critical(format!(
-            "分離先の名前を初期化できません。Undoで今回の操作を戻してください。原因: {error:#}{}",
-            restore_error.map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
-        )));
-    }
-    let created_effects = match port.effect_handles(created) {
-        Ok(effects) => effects,
-        Err(error) => {
-            let restore_error = restore_locks(port, &unlocked_layers).err();
-            return Err(ProcessError::Critical(format!(
-                "分離先のエフェクトを取得できません。Undoしてください: {error:#}{}",
-                restore_error.map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
-            )));
-        }
-    };
+
+    port.validate_created(created, &created_names).map_err(|error| {
+        ProcessError::Critical(format!(
+            "分離先の作成後に検証できません。元のフィルタは残しています。Undoしてください。原因: {error:#}"
+        ))
+    })?;
+    let created_effects = port.effect_handles(created).map_err(|error| {
+        ProcessError::Critical(format!(
+            "分離先のエフェクトを取得できません。Undoしてください: {error:#}"
+        ))
+    })?;
     if created_effects.len() != created_names.len() {
-        let restore_error = restore_locks(port, &unlocked_layers).err();
-        return Err(ProcessError::Critical(format!(
-            "分離先のエフェクト数が一致しません。Undoで今回の操作を戻してください{}",
-            restore_error.map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
-        )));
+        return Err(ProcessError::Critical(
+            "分離先のエフェクト数が一致しません。Undoで今回の操作を戻してください".into(),
+        ));
     }
     for (effect, entry) in created_effects[fixed_count..].iter().zip(&selected_entries) {
         if let Err(error) = port.set_effect_state(*effect, entry.enabled, entry.locked) {
-            let restore_error = restore_locks(port, &unlocked_layers).err();
             return Err(ProcessError::Critical(format!(
-                "分離先の有効・ロック状態を復元できません。Undoで今回の操作を戻してください。原因: {error:#}{}",
-                restore_error.map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
+                "分離先の有効・ロック状態を復元できません。Undoで今回の操作を戻してください。原因: {error:#}"
             )));
         }
     }
 
-    let source_layer = if move_source_down {
-        snapshot.layer + 1
-    } else {
-        snapshot.layer
-    };
-    if !unlocked_layers
-        .iter()
-        .any(|(layer, _)| *layer == source_layer)
-    {
-        let source_layer_locked = match port.get_layer_lock(source_layer) {
-            Ok(locked) => locked,
-            Err(error) => {
-                let restore_error = restore_locks(port, &unlocked_layers).err();
-                return Err(ProcessError::Critical(format!(
-                    "元オブジェクトのレイヤーロックを確認できません。Undoしてください: {error:#}{}",
-                    restore_error
-                        .map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
-                )));
-            }
-        };
-        if source_layer_locked {
-            if let Err(error) = port.set_layer_lock(source_layer, false) {
-                let restore_error = restore_locks(port, &unlocked_layers).err();
-                return Err(ProcessError::Critical(format!(
-                    "元オブジェクトのレイヤーロックを解除できません。Undoしてください: {error:#}{}",
-                    restore_error
-                        .map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
-                )));
-            }
-            unlocked_layers.push((source_layer, true));
-        }
-    }
-
+    // フィルタ効果オブジェクトでは先頭フィルタを固定部分として残し、
+    // 選択された追加フィルタだけを後ろから削除する。
     for effect in selected_effects.into_iter().rev() {
         if let Err(error) = port.set_effect_state(effect, false, false) {
-            let restore_error = restore_locks(port, &unlocked_layers).err();
             return Err(ProcessError::Critical(format!(
-                "元オブジェクトのロックを解除できません。Undoで今回の操作を戻してください。原因: {error:#}{}",
-                restore_error.map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
+                "元オブジェクトのフィルタを削除する準備に失敗しました。Undoしてください。原因: {error:#}"
             )));
         }
         if let Err(error) = port.delete_effect(object, effect) {
-            let restore_error = restore_locks(port, &unlocked_layers).err();
             return Err(ProcessError::Critical(format!(
-                "分離先を作成しましたが、元オブジェクトのフィルタ削除に失敗しました。Undoで今回の操作を戻してください。原因: {error:#}{}",
-                restore_error.map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
+                "分離先を作成しましたが、元オブジェクトのフィルタ削除に失敗しました。Undoで今回の操作を戻してください。原因: {error:#}"
             )));
         }
     }
-    restore_locks(port, &unlocked_layers)
-        .map_err(|error| ProcessError::Critical(format!("{error:#}")))?;
+    // 分離先の種類にかかわらず、最後に標準のオブジェクト名へ戻す。
+    port.set_object_name_default(created).map_err(|error| {
+        ProcessError::Critical(format!(
+            "分離先のオブジェクト名を標準に戻せません。Undoしてください: {error:#}"
+        ))
+    })?;
+
     port.focus(created).map_err(|error| {
         ProcessError::Critical(format!(
             "分離後のフォーカス設定に失敗しました。Undoで今回の操作を戻してください。原因: {error:#}"
@@ -451,51 +710,18 @@ fn process_one_with_selection<P: EditorPort>(
     Ok(())
 }
 
-fn restore_locks<P: EditorPort>(port: &P, layers: &[(usize, bool)]) -> anyhow::Result<()> {
-    for &(layer, was_locked) in layers.iter().rev() {
-        port.set_layer_lock(layer, was_locked)?;
-    }
-    Ok(())
-}
-
-fn recover_layer_unlock_failure<P: EditorPort>(
-    port: &P,
-    unlocked_layers: &[(usize, bool)],
-    reason: String,
-) -> ProcessError {
-    match restore_locks(port, unlocked_layers) {
-        Ok(()) => ProcessError::Failed(reason),
-        Err(error) => ProcessError::Critical(format!(
-            "{reason}; レイヤーロックを復元できません。Undoしてください: {error:#}"
-        )),
-    }
-}
-
-fn selection_is_suffix(selection: &[usize], effect_count: usize) -> bool {
-    selection.last() == effect_count.checked_sub(1).as_ref()
-        && selection
-            .windows(2)
-            .all(|pair| pair[1] == pair[0].saturating_add(1))
-}
-
 fn recover_destination_creation_failure<P: EditorPort>(
     port: &P,
     object: P::Object,
     original_layer: usize,
     original_start: usize,
     move_source_down: bool,
-    unlocked_layers: &[(usize, bool)],
     creation_error: String,
 ) -> ProcessError {
     if move_source_down && let Err(error) = port.move_object(object, original_layer, original_start)
     {
         return ProcessError::Critical(format!(
             "出力先作成失敗後に元オブジェクトを戻せません。Undoしてください。作成エラー: {creation_error}; 復元エラー: {error:#}"
-        ));
-    }
-    if let Err(error) = restore_locks(port, unlocked_layers) {
-        return ProcessError::Critical(format!(
-            "出力先作成失敗後にレイヤーロックを復元できません。Undoしてください。作成エラー: {creation_error}; 復元エラー: {error:#}"
         ));
     }
     ProcessError::Failed(creation_error)
@@ -520,30 +746,10 @@ pub fn execute_basic_selected<P: EditorPort>(
                 summary.warnings += warnings;
                 summary.failed += group_failures;
             }
-            Err(ProcessError::Skipped(reason)) => {
-                summary.skipped += 1;
-                tracing::warn!(
-                    "{}",
-                    crate::report::translate_format(
-                        "基本効果分離をスキップしました: {}",
-                        &[aviutl2::config::translate(&reason)],
-                    )
-                );
-            }
-            Err(ProcessError::Failed(reason)) => {
-                summary.failed += 1;
-                tracing::error!(
-                    "{}",
-                    crate::report::translate_format(
-                        "基本効果分離に失敗しました: {}",
-                        &[aviutl2::config::translate(&reason)],
-                    )
-                );
-            }
-            Err(ProcessError::Critical(reason)) => {
-                summary.failed += 1;
-                summary.critical = Some(reason);
-                break;
+            Err(error) => {
+                if record_error(&mut summary, "基本効果分離", error) {
+                    break;
+                }
             }
         }
     }
@@ -556,18 +762,18 @@ fn process_basic<P: EditorPort>(
     object: P::Object,
     selected_items: Option<&HashSet<String>>,
 ) -> Result<(usize, usize, bool), ProcessError> {
-    let snapshot = port
-        .inspect(object)
-        .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
+    let (snapshot, effects) = port
+        .inspect_with_effects(object)
+        .map_err(ProcessError::skipped)?;
     let output_index = snapshot
         .effects
         .iter()
-        .position(|effect| effect.kind == crate::core::model::EffectKind::Output)
+        .position(|effect| effect.effect_type == aviutl2::generic::EffectType::Output)
         .or_else(|| {
             snapshot
                 .effects
                 .iter()
-                .position(|effect| effect.kind == crate::core::model::EffectKind::Control)
+                .position(|effect| effect.effect_type == aviutl2::generic::EffectType::Control)
         });
     let Some(output_index) = output_index else {
         return Err(ProcessError::Skipped(
@@ -575,9 +781,6 @@ fn process_basic<P: EditorPort>(
         ));
     };
     let source_effect_name = snapshot.effects[output_index].name.as_str();
-    let effects = port
-        .effect_handles(object)
-        .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
     let output_handle = effects
         .get(output_index)
         .copied()
@@ -626,13 +829,13 @@ fn process_basic<P: EditorPort>(
         port.effect_available("回転中心@Basic_S"),
         selected_items,
     )
-    .map_err(|error| ProcessError::Skipped(format!("{error:#}")))?;
+    .map_err(ProcessError::skipped)?;
     let mut supported_groups = Vec::new();
     for group in plan.groups {
         if !port.effect_available(&group.effect_name) {
             plan.skipped.push(crate::report::translate_format(
                 "{}が未導入のため分離できません",
-                &[group.effect_name.clone()],
+                std::slice::from_ref(&group.effect_name),
             ));
             continue;
         }
@@ -663,10 +866,6 @@ fn process_basic<P: EditorPort>(
         &snapshot.effects,
         Purpose::Separate,
     );
-    if snapshot.layer_locked {
-        port.set_layer_lock(snapshot.layer, false)
-            .map_err(|error| ProcessError::Failed(format!("{error:#}")))?;
-    }
     let mut insert_index = insert_at;
     let mut successful_groups = Vec::new();
     let mut group_failures = 0;
@@ -699,6 +898,16 @@ fn process_basic<P: EditorPort>(
                 break;
             }
         }
+        // 分離先フィルタのトラックバーはグループ化を解除する（Group=0）。
+        if group_error.is_none()
+            && port.effect_item_available(&group.effect_name, "Group")
+            && let Err(error) = port.set_effect_item_value(created, "Group", "0")
+        {
+            group_error = Some(crate::report::translate_format(
+                "{}のグループ設定を変更できません: {}",
+                &[group.effect_name.clone(), format!("{error:#}")],
+            ));
+        }
         if group_error.is_none()
             && let Err(error) = port.move_effect(object, created, insert_index)
         {
@@ -730,19 +939,13 @@ fn process_basic<P: EditorPort>(
     }
 
     if successful_groups.is_empty() {
-        restore_layer_lock(port, snapshot.layer, snapshot.layer_locked)
-            .map_err(|error| ProcessError::Critical(format!("{error:#}")))?;
         return Ok((plan.skipped.len(), group_failures, false));
     }
 
     let original_effect = &snapshot.effects[output_index];
     if let Err(error) = port.set_effect_state(output_handle, original_effect.enabled, false) {
-        let restore = restore_layer_lock(port, snapshot.layer, snapshot.layer_locked);
         return Err(ProcessError::Critical(format!(
-            "元の出力項目を編集できません。追加したフィルタは残しています。Undoしてください。原因: {error:#}{}",
-            restore
-                .err()
-                .map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
+            "元の出力項目を編集できません。追加したフィルタは残しています。Undoしてください。原因: {error:#}"
         )));
     }
     for group in &successful_groups {
@@ -755,14 +958,10 @@ fn process_basic<P: EditorPort>(
                         original_effect.locked,
                     )
                     .err();
-                let restore = restore_layer_lock(port, snapshot.layer, snapshot.layer_locked);
                 return Err(ProcessError::Critical(format!(
-                    "基本効果の初期化途中で失敗しました。Undoしてください。原因: {error:#}{}{}",
+                    "基本効果の初期化途中で失敗しました。Undoしてください。原因: {error:#}{}",
                     state_restore.map_or_else(String::new, |error| format!(
                         "; エフェクト状態復元: {error:#}"
-                    )),
-                    restore.err().map_or_else(String::new, |error| format!(
-                        "; レイヤーロック復元: {error:#}"
                     ))
                 )));
             }
@@ -773,18 +972,12 @@ fn process_basic<P: EditorPort>(
         original_effect.enabled,
         original_effect.locked,
     ) {
-        let restore = restore_layer_lock(port, snapshot.layer, snapshot.layer_locked);
         return Err(ProcessError::Critical(format!(
-            "元の出力項目のロック状態を復元できません。Undoしてください。原因: {error:#}{}",
-            restore
-                .err()
-                .map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
+            "元の出力項目のロック状態を復元できません。Undoしてください。原因: {error:#}"
         )));
     }
-    restore_layer_lock(port, snapshot.layer, snapshot.layer_locked)
-        .map_err(|error| ProcessError::Critical(format!("{error:#}")))?;
     port.focus(object)
-        .map_err(|error| ProcessError::Critical(format!("{error:#}")))?;
+        .map_err(ProcessError::critical)?;
     for warning in &plan.skipped {
         tracing::warn!("{}", aviutl2::config::translate(warning));
     }
@@ -798,16 +991,6 @@ fn process_basic<P: EditorPort>(
     Ok((plan.skipped.len(), group_failures, true))
 }
 
-fn restore_layer_lock<P: EditorPort>(
-    port: &P,
-    layer: usize,
-    was_locked: bool,
-) -> anyhow::Result<()> {
-    if was_locked {
-        port.set_layer_lock(layer, true)?;
-    }
-    Ok(())
-}
 
 struct MergeSource<O, E> {
     object: O,
@@ -825,16 +1008,17 @@ pub fn execute_merge<P: EditorPort>(
     let all_objects = match port.all_objects() {
         Ok(objects) => objects,
         Err(error) => {
-            summary.failed = 1;
-            summary.critical = Some(format!("オブジェクト一覧を取得できません: {error:#}"));
-            crate::report::log_summary(&summary);
-            return summary;
+            return abort_merge(
+                summary,
+                1,
+                format!("オブジェクト一覧を取得できません: {error:#}"),
+            );
         }
     };
     let mut inspected = Vec::new();
     for object in all_objects {
-        match port.inspect(object) {
-            Ok(snapshot) => inspected.push((object, snapshot)),
+        match port.inspect_with_effects(object) {
+            Ok((snapshot, handles)) => inspected.push((object, snapshot, handles)),
             Err(error) if selected_objects.contains(&object) => {
                 summary.skipped += 1;
                 tracing::warn!(
@@ -858,13 +1042,17 @@ pub fn execute_merge<P: EditorPort>(
     let excluded = inspected
         .iter()
         .enumerate()
-        .filter_map(|(index, (object, _))| selected_objects.contains(object).then_some(index))
+        .filter_map(|(index, (object, _, _))| {
+            selected_objects.contains(object).then_some(index)
+        })
         .collect::<Vec<_>>();
     let mut sources = Vec::new();
     let mut groups = std::collections::BTreeMap::<usize, Vec<usize>>::new();
 
     for &object in selected_objects {
-        let Some((_, snapshot)) = inspected.iter().find(|(candidate, _)| *candidate == object)
+        let Some((_, snapshot, handles)) = inspected
+            .iter()
+            .find(|(candidate, _, _)| *candidate == object)
         else {
             continue;
         };
@@ -887,12 +1075,30 @@ pub fn execute_merge<P: EditorPort>(
                 continue;
             }
         };
+        // 以前は filter_map で範囲外インデックスを黙って捨てており、
+        // 不完全な選択のままメディア対応判定と結合が進む可能性があった。
+        // ハンドル取得側（下の selected_handles）と同じく、欠けたらスキップする。
+        let Some(selected_entries) = selection
+            .0
+            .iter()
+            .map(|&index| snapshot.effects.get(index))
+            .collect::<Option<Vec<_>>>()
+        else {
+            summary.skipped += 1;
+            tracing::warn!(
+                "{}",
+                aviutl2::config::translate("結合対象のエフェクト位置が不正です")
+            );
+            continue;
+        };
+        // 結合先は「直上のオブジェクト」が原則。直上がメディア非対応の場合は
+        // さらに上を探さずエラーにする（実機テスト B-4 の要望）。
         let target_index = crate::core::merge::find_target_index(
             snapshot,
             inspected
                 .iter()
                 .enumerate()
-                .map(|(index, (_, candidate))| (index, candidate)),
+                .map(|(index, (_, candidate, _))| (index, candidate)),
             &excluded,
         );
         let Some(target_index) = target_index else {
@@ -903,40 +1109,18 @@ pub fn execute_merge<P: EditorPort>(
             );
             continue;
         };
-        let selected_entries = selection
-            .0
+        if !selected_entries
             .iter()
-            .filter_map(|&index| snapshot.effects.get(index))
-            .collect::<Vec<_>>();
-        let target_snapshot = &inspected[target_index].1;
-        if let Some(effect) = selected_entries.iter().find(|effect| {
-            (target_snapshot.video && !effect.supports_video)
-                || (target_snapshot.audio && !effect.supports_audio)
-        }) {
+            .all(|effect| crate::core::merge::supports_target_media(&inspected[target_index].1, effect))
+        {
             summary.failed += 1;
             tracing::error!(
                 "{}",
-                crate::report::translate_format(
-                    "結合先のメディア種別に対応しないフィルタです: {}",
-                    &[effect.name.clone()],
-                )
+                aviutl2::config::translate("直上のオブジェクトが結合対象のフィルタに対応していません")
             );
             continue;
         }
-        let handles = match port.effect_handles(object) {
-            Ok(handles) => handles,
-            Err(error) => {
-                summary.skipped += 1;
-                tracing::warn!(
-                    "{}",
-                    crate::report::translate_format(
-                        "結合元のエフェクトハンドルを取得できません: {}",
-                        &[format!("{error:#}")],
-                    )
-                );
-                continue;
-            }
-        };
+        let target_snapshot = &inspected[target_index].1;
         let selected_handles = selection
             .0
             .iter()
@@ -950,24 +1134,19 @@ pub fn execute_merge<P: EditorPort>(
             );
             continue;
         };
-        if snapshot.section_count != target_snapshot.section_count {
+        // 警告は中間点の情報が失われる場合（結合元の区間数 > 結合先の区間数）のみ。
+        if snapshot.section_count > target_snapshot.section_count {
             summary.warnings += 1;
             tracing::warn!(
                 "{}",
                 crate::report::translate_format(
-                    "中間点の区間数が異なる結合: 結合元({}レイヤー、{}フレーム、{}) {} 区間、結合先({}レイヤー、{}フレーム、{}) {} 区間",
+                    "中間点の区間数が異なる結合: 結合元({}レイヤー、{}フレーム) {} 区間、結合先({}レイヤー、{}フレーム) {} 区間",
                     &[
                         (snapshot.layer + 1).to_string(),
                         snapshot.start.to_string(),
-                        snapshot.name.as_deref().unwrap_or("名前なし").to_string(),
                         snapshot.section_count.to_string(),
                         (target_snapshot.layer + 1).to_string(),
                         target_snapshot.start.to_string(),
-                        target_snapshot
-                            .name
-                            .as_deref()
-                            .unwrap_or("名前なし")
-                            .to_string(),
                         target_snapshot.section_count.to_string(),
                     ],
                 )
@@ -989,8 +1168,12 @@ pub fn execute_merge<P: EditorPort>(
     }
 
     let mut prepared = Vec::new();
+    // 仮オブジェクトの配置レイヤーの下限。同一セクション内では作成直後の
+    // 仮オブジェクトがレイヤー列挙に反映されない場合があるため、
+    // 前のグループで使ったレイヤーより上からは探さない（重なり失敗の回避）。
+    let mut temp_layer_floor = 0usize;
     for (target_index, source_indices) in &groups {
-        let (target_object, target_snapshot) = &inspected[*target_index];
+        let (target_object, target_snapshot, _) = &inspected[*target_index];
         let mut source_refs = Vec::with_capacity(source_indices.len());
         for &source_index in source_indices {
             let source = &sources[source_index];
@@ -1026,12 +1209,7 @@ pub fn execute_merge<P: EditorPort>(
                     .ok_or_else(|| anyhow::anyhow!("結合対象のエフェクト位置が不正です"));
                 match effect {
                     Ok(effect) => states.push((effect.enabled, effect.locked)),
-                    Err(error) => {
-                        summary.failed += 1;
-                        summary.critical = Some(format!("{error:#}"));
-                        crate::report::log_summary(&summary);
-                        return summary;
-                    }
+                    Err(error) => return abort_merge(summary, 1, format!("{error:#}")),
                 }
             }
         }
@@ -1044,17 +1222,19 @@ pub fn execute_merge<P: EditorPort>(
             .checked_sub(target_snapshot.start)
             .and_then(|length| length.checked_add(1));
         let Some(length) = length else {
-            summary.failed += source_indices.len();
-            summary.critical = Some("結合先のフレーム範囲が不正です".into());
-            crate::report::log_summary(&summary);
-            return summary;
+            return abort_merge(
+                summary,
+                source_indices.len(),
+                "結合先のフレーム範囲が不正です".into(),
+            );
         };
         let start_layer = inspected
             .iter()
-            .map(|(_, snapshot)| snapshot.layer)
+            .map(|(_, snapshot, _)| snapshot.layer)
             .max()
             .unwrap_or(target_snapshot.layer)
-            .saturating_add(1);
+            .saturating_add(1)
+            .max(temp_layer_floor);
         let temp_layer = match port.find_free_layer(start_layer, range) {
             Ok(Some(layer)) => layer,
             Ok(None) => {
@@ -1066,33 +1246,13 @@ pub fn execute_merge<P: EditorPort>(
                 continue;
             }
             Err(error) => {
-                summary.failed += source_indices.len();
-                summary.critical = Some(format!("仮配置先を判定できません: {error:#}"));
-                crate::report::log_summary(&summary);
-                return summary;
+                return abort_merge(
+                    summary,
+                    source_indices.len(),
+                    format!("仮配置先を判定できません: {error:#}"),
+                );
             }
         };
-        let temp_was_locked = match port.get_layer_lock(temp_layer) {
-            Ok(locked) => locked,
-            Err(error) => {
-                summary.failed += source_indices.len();
-                summary.critical = Some(format!("仮配置レイヤーを確認できません: {error:#}"));
-                crate::report::log_summary(&summary);
-                return summary;
-            }
-        };
-        if temp_was_locked && let Err(error) = port.set_layer_lock(temp_layer, false) {
-            let restore = port.set_layer_lock(temp_layer, true);
-            summary.failed += source_indices.len();
-            summary.critical = Some(format!(
-                "仮配置レイヤーのロックを解除できません: {error:#}{}",
-                restore
-                    .err()
-                    .map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
-            ));
-            crate::report::log_summary(&summary);
-            return summary;
-        }
         let temp_object = match port.create_from_alias(
             &alias_text,
             temp_layer,
@@ -1101,94 +1261,49 @@ pub fn execute_merge<P: EditorPort>(
         ) {
             Ok(object) => object,
             Err(error) => {
-                let restore = restore_layer_lock(port, temp_layer, temp_was_locked);
-                summary.failed += source_indices.len();
-                summary.critical = Some(format!(
-                    "結合後オブジェクトの仮作成に失敗しました。既存の仮オブジェクトが残る場合はUndoしてください: {error:#}{}",
-                    restore.err().map_or_else(String::new, |error| format!(
-                        "; レイヤーロック復元: {error:#}"
-                    ))
-                ));
-                crate::report::log_summary(&summary);
-                return summary;
+                return abort_merge(
+                    summary,
+                    source_indices.len(),
+                    format!(
+                        "結合後オブジェクトの仮作成に失敗しました。既存の仮オブジェクトが残る場合はUndoしてください: {error:#}"
+                    ),
+                );
             }
         };
-        let restore_temp_lock = || restore_layer_lock(port, temp_layer, temp_was_locked);
         if let Err(error) = port.validate_created(temp_object, &expected_names) {
-            let restore = restore_temp_lock();
-            summary.failed += source_indices.len();
-            summary.critical = Some(format!(
-                "結合後オブジェクトを検証できません。Undoしてください: {error:#}{}",
-                restore.err().map_or_else(String::new, |error| format!(
-                    "; レイヤーロック復元: {error:#}"
-                ))
-            ));
-            crate::report::log_summary(&summary);
-            return summary;
+            return abort_merge(
+                summary,
+                source_indices.len(),
+                format!("結合後オブジェクトを検証できません。Undoしてください: {error:#}"),
+            );
         }
         let new_effects = match port.effect_handles(temp_object) {
             Ok(effects) if effects.len() == states.len() => effects,
             Ok(_) => {
-                let restore = restore_temp_lock();
-                summary.failed += source_indices.len();
-                summary.critical = Some(format!(
-                    "結合後のエフェクト数が一致しません。Undoしてください{}",
-                    restore.err().map_or_else(String::new, |error| format!(
-                        "; レイヤーロック復元: {error:#}"
-                    ))
-                ));
-                crate::report::log_summary(&summary);
-                return summary;
+                return abort_merge(
+                    summary,
+                    source_indices.len(),
+                    "結合後のエフェクト数が一致しません。Undoしてください".into(),
+                );
             }
             Err(error) => {
-                let restore = restore_temp_lock();
-                summary.failed += source_indices.len();
-                summary.critical = Some(format!(
-                    "結合後のエフェクトを取得できません: {error:#}{}",
-                    restore.err().map_or_else(String::new, |error| format!(
-                        "; レイヤーロック復元: {error:#}"
-                    ))
-                ));
-                crate::report::log_summary(&summary);
-                return summary;
+                return abort_merge(
+                    summary,
+                    source_indices.len(),
+                    format!("結合後のエフェクトを取得できません: {error:#}"),
+                );
             }
         };
         for (effect, (enabled, locked)) in new_effects.iter().zip(states) {
             if let Err(error) = port.set_effect_state(*effect, enabled, locked) {
-                let restore = restore_temp_lock();
-                summary.failed += source_indices.len();
-                summary.critical = Some(format!(
-                    "結合後のエフェクト状態を復元できません。Undoしてください: {error:#}{}",
-                    restore.err().map_or_else(String::new, |error| format!(
-                        "; レイヤーロック復元: {error:#}"
-                    ))
-                ));
-                crate::report::log_summary(&summary);
-                return summary;
+                return abort_merge(
+                    summary,
+                    source_indices.len(),
+                    format!("結合後のエフェクト状態を復元できません。Undoしてください: {error:#}"),
+                );
             }
         }
-        if let Err(error) = port.set_object_metadata(
-            temp_object,
-            target_snapshot.name.as_deref(),
-            target_snapshot.flags,
-        ) {
-            let restore = restore_temp_lock();
-            summary.failed += source_indices.len();
-            summary.critical = Some(format!(
-                "結合先の名前・フラグを復元できません。Undoしてください: {error:#}{}",
-                restore.err().map_or_else(String::new, |error| format!(
-                    "; レイヤーロック復元: {error:#}"
-                ))
-            ));
-            crate::report::log_summary(&summary);
-            return summary;
-        }
-        if temp_was_locked && let Err(error) = port.set_layer_lock(temp_layer, true) {
-            summary.failed += source_indices.len();
-            summary.critical = Some(format!("仮配置レイヤーを再ロックできません: {error:#}"));
-            crate::report::log_summary(&summary);
-            return summary;
-        }
+        temp_layer_floor = temp_layer.saturating_add(1);
         prepared.push((
             *target_object,
             target_snapshot.clone(),
@@ -1199,34 +1314,12 @@ pub fn execute_merge<P: EditorPort>(
 
     let mut applied_source_indices = Vec::new();
     for (target_object, target_snapshot, temp_object, source_indices) in &prepared {
-        let layer_was_locked = target_snapshot.layer_locked;
-        if layer_was_locked && let Err(error) = port.set_layer_lock(target_snapshot.layer, false) {
-            let restore = port.set_layer_lock(target_snapshot.layer, true);
-            summary.failed += source_indices.len();
-            summary.critical = Some(format!(
-                "結合先のレイヤーロックを解除できません: {error:#}{}",
-                restore
-                    .err()
-                    .map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
-            ));
-            break;
-        }
-        let apply_result = port.delete_object(*target_object).and_then(|()| {
+        if let Err(error) = port.delete_object(*target_object).and_then(|()| {
             port.move_object(*temp_object, target_snapshot.layer, target_snapshot.start)
-        });
-        let lock_result = if layer_was_locked {
-            port.set_layer_lock(target_snapshot.layer, true)
-        } else {
-            Ok(())
-        };
-        let apply_error = apply_result.err();
-        let lock_error = lock_result.err();
-        if apply_error.is_some() || lock_error.is_some() {
+        }) {
             summary.failed += source_indices.len();
             summary.critical = Some(format!(
-                "結合先の置き換え、またはレイヤーロック復元に失敗しました。仮オブジェクトが残っています。Undoしてください{}{}",
-                apply_error.map_or_else(String::new, |error| format!("; 置き換え: {error:#}")),
-                lock_error.map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
+                "結合先の置き換えに失敗しました。仮オブジェクトが残っています。Undoしてください: {error:#}"
             ));
             break;
         }
@@ -1241,18 +1334,6 @@ pub fn execute_merge<P: EditorPort>(
     if summary.critical.is_none() {
         for (source_index, target_object) in applied_source_indices {
             let source = &sources[source_index];
-            let layer_locked = source.snapshot.layer_locked;
-            if layer_locked && let Err(error) = port.set_layer_lock(source.snapshot.layer, false) {
-                let restore = port.set_layer_lock(source.snapshot.layer, true);
-                summary.failed += 1;
-                summary.critical = Some(format!(
-                    "結合元のレイヤーロックを解除できません: {error:#}{}",
-                    restore
-                        .err()
-                        .map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
-                ));
-                break;
-            }
             let delete_object =
                 crate::core::merge::can_delete_source(&source.snapshot, &source.indices);
             let source_will_be_deleted = matches!(&delete_object, Ok(true));
@@ -1274,21 +1355,11 @@ pub fn execute_merge<P: EditorPort>(
                 }
                 Err(error) => Err(error),
             };
-            let restore = if layer_locked {
-                port.set_layer_lock(source.snapshot.layer, true)
-            } else {
-                Ok(())
-            };
             let apply_error = apply.err();
-            let restore_error = restore.err();
-            if apply_error.is_some() || restore_error.is_some() {
+            if let Some(error) = apply_error {
                 summary.failed += 1;
                 summary.critical = Some(format!(
-                    "結合先を更新しましたが、結合元の処理またはレイヤーロック復元に失敗しました。Undoしてください{}{}",
-                    apply_error
-                        .map_or_else(String::new, |error| format!("; 結合元処理: {error:#}")),
-                    restore_error
-                        .map_or_else(String::new, |error| format!("; ロック復元: {error:#}"))
+                    "結合先を更新しましたが、結合元の処理に失敗しました。Undoしてください: {error:#}"
                 ));
                 break;
             }
@@ -1314,8 +1385,8 @@ pub fn order_objects<P: EditorPort>(port: &P, objects: &mut [P::Object]) -> anyh
         .iter()
         .copied()
         .map(|object| {
-            let snapshot: ObjectSnapshot = port.inspect(object)?;
-            Ok(((snapshot.layer, snapshot.start), object))
+            let position = port.object_position(object)?;
+            Ok((position, object))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     ordered.sort_by_key(|(key, _)| *key);
@@ -1327,9 +1398,86 @@ pub fn order_objects<P: EditorPort>(port: &P, objects: &mut [P::Object]) -> anyh
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dual_group_control_indices_are_remapped_after_audio_removal() {
+        assert_eq!(remap_indices_after_removal(&[0, 2, 4], &[1, 3]), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn dual_group_control_indices_are_remapped_after_video_removal() {
+        assert_eq!(remap_indices_after_removal(&[1, 3, 5], &[0, 2, 4]), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn dual_group_control_candidates_support_middle_layer_layout() {
+        assert_eq!(
+            dual_group_control_layer_candidates(1),
+            vec![(0, 1, 2), (1, 2, 3)]
+        );
+    }
+
+    #[test]
+    fn image_composite_selection_ignores_audio_only_filters() {
+        let snapshot = ObjectSnapshot {
+            layer: 0,
+            start: 0,
+            end: 10,
+            alias: String::new(),
+            effects: [(true, false), (false, true), (true, true)]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (supports_video, supports_audio))| EffectEntry {
+                    index,
+                    name: format!("Filter{index}"),
+                    effect_type: aviutl2::generic::EffectType::Filter,
+                    enabled: true,
+                    locked: false,
+                    flags: aviutl2::generic::EffectFlag::from_bits((supports_video as i32) | ((supports_audio as i32) << 1) | ((true as i32) << 2) | ((false as i32) << 3)),
+                })
+                .collect(),
+            section_count: 1,
+        };
+        assert_eq!(
+            video_filter_selection(&snapshot, &crate::core::model::Selection(vec![0, 1, 2])).0,
+            vec![0, 2]
+        );
+    }
+
     use super::*;
-    use crate::core::model::{EffectEntry, EffectKind, ObjectFlags};
+    use crate::core::model::EffectEntry;
     use std::cell::RefCell;
+
+    #[test]
+    fn all_selection_keeps_first_filter_of_filter_effect_object() {
+        let snapshot = ObjectSnapshot {
+            layer: 0,
+            start: 0,
+            end: 10,
+            alias: String::new(),
+            effects: ["基底フィルタ", "ぼかし", "色調補正"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| EffectEntry {
+                    index,
+                    name: name.into(),
+                    effect_type: aviutl2::generic::EffectType::Filter,
+                    enabled: true,
+                    locked: false,
+                    flags: aviutl2::generic::EffectFlag::from_bits((true as i32) | ((false as i32) << 1) | ((true as i32) << 2) | ((false as i32) << 3)),
+                })
+                .collect(),
+            section_count: 1,
+        };
+
+        let selection = crate::core::scope::resolve(
+            &snapshot,
+            &crate::core::scope::Scope::All,
+            None,
+            crate::core::model::Purpose::Separate,
+        )
+        .unwrap();
+        assert_eq!(selection.0, [1, 2]);
+    }
 
     #[test]
     fn mixed_media_selection_partitions_video_before_audio() {
@@ -1344,20 +1492,12 @@ mod tests {
                 .map(|(index, (supports_video, supports_audio))| EffectEntry {
                     index,
                     name: format!("Filter{index}"),
-                    kind: EffectKind::Filter,
+                    effect_type: aviutl2::generic::EffectType::Filter,
                     enabled: true,
                     locked: false,
-                    supports_video,
-                    supports_audio,
-                    supports_filter: true,
-                    supports_camera: false,
+                    flags: aviutl2::generic::EffectFlag::from_bits((supports_video as i32) | ((supports_audio as i32) << 1) | ((true as i32) << 2) | ((false as i32) << 3)),
                 })
                 .collect(),
-            name: None,
-            layer_locked: false,
-            flags: ObjectFlags::default(),
-            video: true,
-            audio: true,
             section_count: 1,
         };
         let (video, audio) =
@@ -1380,20 +1520,12 @@ mod tests {
                 .map(|(index, (supports_video, supports_audio))| EffectEntry {
                     index,
                     name: format!("Filter{index}"),
-                    kind: EffectKind::Filter,
+                    effect_type: aviutl2::generic::EffectType::Filter,
                     enabled: true,
                     locked: false,
-                    supports_video,
-                    supports_audio,
-                    supports_filter: true,
-                    supports_camera: false,
+                    flags: aviutl2::generic::EffectFlag::from_bits((supports_video as i32) | ((supports_audio as i32) << 1) | ((true as i32) << 2) | ((false as i32) << 3)),
                 })
                 .collect(),
-            name: None,
-            layer_locked: false,
-            flags: ObjectFlags::default(),
-            video: true,
-            audio: true,
             section_count: 1,
         };
         assert!(
@@ -1421,23 +1553,15 @@ mod tests {
                 effects: vec![EffectEntry {
                     index: 0,
                     name: self.source_name.into(),
-                    kind: if self.source_name == "グループ制御" {
-                        EffectKind::Control
+                    effect_type: if self.source_name == "グループ制御" {
+                        aviutl2::generic::EffectType::Control
                     } else {
-                        EffectKind::Output
+                        aviutl2::generic::EffectType::Output
                     },
+                    flags: aviutl2::generic::EffectFlag::from_bits(7),
                     enabled: true,
                     locked: false,
-                    supports_video: true,
-                    supports_audio: true,
-                    supports_filter: true,
-                    supports_camera: false,
                 }],
-                name: None,
-                layer_locked: false,
-                flags: ObjectFlags::default(),
-                video: true,
-                audio: false,
                 section_count: 1,
             })
         }
@@ -1483,10 +1607,6 @@ mod tests {
 
         fn is_layer_free(&self, _: usize, _: FrameRange, _: Option<usize>) -> anyhow::Result<bool> {
             anyhow::bail!("unused")
-        }
-
-        fn get_layer_lock(&self, _: usize) -> anyhow::Result<bool> {
-            Ok(false)
         }
 
         fn create_from_alias(
@@ -1551,24 +1671,11 @@ mod tests {
             anyhow::bail!("unused")
         }
 
-        fn move_object(&self, _: usize, _: usize, _: usize) -> anyhow::Result<()> {
-            anyhow::bail!("unused")
-        }
-
-        fn set_object_metadata(
-            &self,
-            _: usize,
-            _: Option<&str>,
-            _: ObjectFlags,
-        ) -> anyhow::Result<()> {
-            anyhow::bail!("unused")
-        }
-
-        fn set_layer_lock(&self, _: usize, _: bool) -> anyhow::Result<()> {
+        fn set_object_name_default(&self, _: usize) -> anyhow::Result<()> {
             Ok(())
         }
 
-        fn set_object_name(&self, _: usize, _: Option<&str>) -> anyhow::Result<()> {
+        fn move_object(&self, _: usize, _: usize, _: usize) -> anyhow::Result<()> {
             anyhow::bail!("unused")
         }
 

@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use aviutl2::generic::{EditSection, EffectFlag, EffectType, ObjectFlagType, ObjectHandle};
+use aviutl2::generic::{EditSection, ObjectHandle};
 
 use crate::core::{
     alias,
-    model::{EffectEntry, EffectKind, ObjectSnapshot},
+    model::{EffectEntry, ObjectSnapshot},
     placement::{self, FrameRange},
 };
 
@@ -12,58 +12,30 @@ use super::port::{EditorPort, assert_effect_order};
 
 pub struct AviUtl2Port<'a> {
     edit: &'a EditSection,
-    effects: HashMap<String, PluginEffect>,
+    effects: HashSet<String>,
     effect_items: HashMap<String, std::collections::HashSet<String>>,
 }
 
-#[derive(Clone, Copy)]
-struct PluginEffect {
-    kind: EffectType,
-    flags: EffectFlag,
-}
-
 impl<'a> AviUtl2Port<'a> {
+    /// `effect_names` は「存在するエフェクト名」の集合だけが必要。
+    /// 以前は (名前, 種別, フラグ) の3つ組を受け取って種別とフラグを捨てており、
+    /// 呼び出し側にも無駄な受け渡しを強要していた。
     pub fn new(
         edit: &'a EditSection,
-        effects: impl IntoIterator<Item = (String, EffectType, EffectFlag)>,
+        effect_names: impl IntoIterator<Item = String>,
         effect_items: HashMap<String, std::collections::HashSet<String>>,
     ) -> Self {
         Self {
             edit,
-            effects: effects
-                .into_iter()
-                .map(|(name, kind, flags)| (name, PluginEffect { kind, flags }))
-                .collect(),
+            effects: effect_names.into_iter().collect(),
             effect_items,
         }
     }
 
-    fn effect_kind(kind: EffectType) -> EffectKind {
-        match kind {
-            EffectType::Filter => EffectKind::Filter,
-            EffectType::Input => EffectKind::Input,
-            EffectType::SceneChange => EffectKind::SceneChange,
-            EffectType::Control => EffectKind::Control,
-            EffectType::Output => EffectKind::Output,
-        }
-    }
-}
-
-impl EditorPort for AviUtl2Port<'_> {
-    type Object = ObjectHandle;
-    type Effect = aviutl2::generic::EffectHandle;
-
-    fn effect_available(&self, name: &str) -> bool {
-        self.effects.contains_key(name)
-    }
-
-    fn effect_item_available(&self, effect: &str, item: &str) -> bool {
-        self.effect_items
-            .get(effect)
-            .is_some_and(|items| items.contains(item))
-    }
-
-    fn inspect(&self, object: Self::Object) -> anyhow::Result<ObjectSnapshot> {
+    fn inspect_with_effects_impl(
+        &self,
+        object: ObjectHandle,
+    ) -> anyhow::Result<(ObjectSnapshot, Vec<aviutl2::generic::EffectHandle>)> {
         let alias_text = self.edit.get_object_alias(object)?;
         let parsed = alias::parse(&alias_text)?;
         let effects = self.edit.get_effects(object)?;
@@ -79,56 +51,62 @@ impl EditorPort for AviUtl2Port<'_> {
                 name == section.effect_name,
                 "エフェクト一覧とエイリアスの順序が一致しません"
             );
-            let plugin = *self
-                .effects
-                .get(&name)
-                .ok_or_else(|| anyhow::anyhow!("エフェクト種別を判定できません: {name}"))?;
+            anyhow::ensure!(
+                self.effects.contains(&name),
+                "エフェクト種別を判定できません: {name}"
+            );
+            let (effect_type, flags) = self.edit.get_effect_type_flag(*effect)?;
             entries.push(EffectEntry {
                 index,
                 name,
-                kind: Self::effect_kind(plugin.kind),
+                effect_type,
+                flags,
                 enabled: self.edit.get_effect_enable(*effect)?,
                 locked: self.edit.get_effect_lock(*effect)?,
-                supports_video: plugin.flags.video,
-                supports_audio: plugin.flags.audio,
-                supports_filter: plugin.flags.as_filter,
-                supports_camera: plugin.flags.camera,
             });
         }
 
         let frame = self.edit.get_object_layer_frame(object)?;
-        let media_effect = entries
-            .iter()
-            .find(|effect| effect.kind == crate::core::model::EffectKind::Output)
-            .or_else(|| entries.first());
-        let video = media_effect.is_some_and(|effect| effect.supports_video);
-        let audio = media_effect.is_some_and(|effect| effect.supports_audio);
-        Ok(ObjectSnapshot {
+        let snapshot = ObjectSnapshot {
             layer: frame.layer,
             start: frame.start,
             end: frame.end,
             alias: alias_text,
             effects: entries,
-            name: self.edit.get_object_name(object)?,
-            layer_locked: self.edit.get_layer_lock(frame.layer)?,
-            flags: crate::core::model::ObjectFlags {
-                group: self
-                    .edit
-                    .get_object_flag(object, ObjectFlagType::EnableGroup)?,
-                camera: self
-                    .edit
-                    .get_object_flag(object, ObjectFlagType::EnableCamera)?,
-                clipping: self
-                    .edit
-                    .get_object_flag(object, ObjectFlagType::ClippingObject)?,
-                clipping_upper: self
-                    .edit
-                    .get_object_flag(object, ObjectFlagType::ClippingUpperObject)?,
-            },
-            video,
-            audio,
             section_count: self.edit.get_object_section_num(object)?,
-        })
+        };
+        Ok((snapshot, effects))
+    }
+}
+
+impl EditorPort for AviUtl2Port<'_> {
+    type Object = ObjectHandle;
+    type Effect = aviutl2::generic::EffectHandle;
+
+    fn effect_available(&self, name: &str) -> bool {
+        self.effects.contains(name)
+    }
+
+    fn effect_item_available(&self, effect: &str, item: &str) -> bool {
+        self.effect_items
+            .get(effect)
+            .is_some_and(|items| items.contains(item))
+    }
+
+    fn inspect(&self, object: Self::Object) -> anyhow::Result<ObjectSnapshot> {
+        Ok(self.inspect_with_effects_impl(object)?.0)
+    }
+
+    fn inspect_with_effects(
+        &self,
+        object: Self::Object,
+    ) -> anyhow::Result<(ObjectSnapshot, Vec<Self::Effect>)> {
+        self.inspect_with_effects_impl(object)
+    }
+
+    fn object_position(&self, object: Self::Object) -> anyhow::Result<(usize, usize)> {
+        let frame = self.edit.get_object_layer_frame(object)?;
+        Ok((frame.layer, frame.start))
     }
 
     fn effect_handles(&self, object: Self::Object) -> anyhow::Result<Vec<Self::Effect>> {
@@ -187,10 +165,6 @@ impl EditorPort for AviUtl2Port<'_> {
             }
         }
         Ok(true)
-    }
-
-    fn get_layer_lock(&self, layer: usize) -> anyhow::Result<bool> {
-        Ok(self.edit.get_layer_lock(layer)?)
     }
 
     fn create_from_alias(
@@ -284,37 +258,19 @@ impl EditorPort for AviUtl2Port<'_> {
         Ok(self.edit.delete_object(object)?)
     }
 
+    fn set_object_name_default(&self, object: Self::Object) -> anyhow::Result<()> {
+        Ok(self.edit.set_object_name(object, None)?)
+    }
+
     fn move_object(&self, object: Self::Object, layer: usize, start: usize) -> anyhow::Result<()> {
         Ok(self.edit.move_object(object, layer, start)?)
-    }
-
-    fn set_object_metadata(
-        &self,
-        object: Self::Object,
-        name: Option<&str>,
-        flags: crate::core::model::ObjectFlags,
-    ) -> anyhow::Result<()> {
-        self.edit.set_object_name(object, name)?;
-        for (flag, value) in [
-            (ObjectFlagType::EnableGroup, flags.group),
-            (ObjectFlagType::EnableCamera, flags.camera),
-            (ObjectFlagType::ClippingObject, flags.clipping),
-            (ObjectFlagType::ClippingUpperObject, flags.clipping_upper),
-        ] {
-            self.edit.set_object_flag(object, flag, value)?;
-        }
-        Ok(())
-    }
-
-    fn set_layer_lock(&self, layer: usize, locked: bool) -> anyhow::Result<()> {
-        Ok(self.edit.set_layer_lock(layer, locked)?)
-    }
-
-    fn set_object_name(&self, object: Self::Object, name: Option<&str>) -> anyhow::Result<()> {
-        Ok(self.edit.set_object_name(object, name)?)
     }
 
     fn focus(&self, object: Self::Object) -> anyhow::Result<()> {
         Ok(self.edit.set_focus_object(Some(object))?)
     }
 }
+
+
+// 注: ObjectSnapshot::supports_* のテストは core::merge のテストでカバーされているため、
+// ここに重複して置かれていた同内容のテストは削除した。

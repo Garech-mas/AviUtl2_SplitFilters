@@ -34,6 +34,21 @@ fn raw_or_default(item: Option<&ItemValue>, default: &str) -> String {
     item.map_or_else(|| default.to_string(), |item| item.raw.clone())
 }
 
+/// 縦横比を X / Y 方向の拡大率へ変換する。
+/// 正の縦横比は X を、負の縦横比は Y を縮める。アニメーション中は変換できないため 100% のまま。
+fn aspect_axis(aspect: Option<&ItemValue>, movable: bool, positive: bool) -> String {
+    if movable {
+        return "100.000".to_string();
+    }
+    aspect
+        .and_then(|item| item.numeric)
+        .filter(|value| if positive { *value > 0.0 } else { *value < 0.0 })
+        .map_or_else(
+            || "100.000".to_string(),
+            |value| format!("{:.3}", 100.0 - value.abs()),
+        )
+}
+
 fn mapped_group(
     items: &BTreeMap<String, ItemValue>,
     effect_name: &str,
@@ -105,7 +120,6 @@ pub fn plan_selected(
                 ("Z軸回転", "Z", 0.0, "0.00"),
             ][..],
         ),
-        ("透明度", &[("透明度", "透明度", 0.0, "0.00")][..]),
     ] {
         if effect_name == "回転中心@Basic_S" && !has_basic_s {
             if ["中心X", "中心Y", "中心Z"].iter().any(|item| {
@@ -128,39 +142,21 @@ pub fn plan_selected(
     let scale_default = default_or_missing(scale, 100.0);
     let aspect_movable = aspect.is_some_and(|item| item.animated);
     let aspect_default = default_or_missing(aspect, 0.0);
+    if aspect_selected && !aspect_default && aspect_movable {
+        // 移動方法つきの縦横比は変換して移せない。理由を残さないと
+        // 「分離する基本効果がありません」という誤解を招くメッセージになる。
+        skipped.push("縦横比に移動方法が設定されているため分離できません".into());
+    }
     if (scale_selected && !scale_default) || (aspect_selected && !aspect_default && !aspect_movable)
     {
-        let x = if !aspect_movable {
-            aspect
-                .and_then(|item| item.numeric)
-                .filter(|value| *value > 0.0)
-                .map_or_else(
-                    || "100.000".to_string(),
-                    |value| format!("{:.3}", 100.0 - value),
-                )
-        } else {
-            "100.000".to_string()
-        };
-        let y = if !aspect_movable {
-            aspect
-                .and_then(|item| item.numeric)
-                .filter(|value| *value < 0.0)
-                .map_or_else(
-                    || "100.000".to_string(),
-                    |value| format!("{:.3}", 100.0 + value),
-                )
-        } else {
-            "100.000".to_string()
-        };
-        let mut values = vec![
+        // values に「縦横比」という項目は入らない（入るのは拡大率/X/Y/Z）ため、
+        // 以前ここにあった aspect_movable 時の retain は常に無意味な処理だった。
+        let values = vec![
             ("拡大率".into(), raw_or_default(scale, "100.000")),
-            ("X".into(), x),
-            ("Y".into(), y),
+            ("X".into(), aspect_axis(aspect, aspect_movable, true)),
+            ("Y".into(), aspect_axis(aspect, aspect_movable, false)),
             ("Z".into(), "100.000".into()),
         ];
-        if aspect_movable {
-            values.retain(|(name, _)| name != "縦横比");
-        }
         let mut resets = Vec::new();
         if scale_selected && !scale_default {
             resets.push(("拡大率".into(), "100.000".into()));
@@ -173,6 +169,16 @@ pub fn plan_selected(
             values,
             resets,
         });
+    }
+
+    // 透明度は拡大率より後に並べる（生成順 = 挿入順。実機テスト B-5 の要望）。
+    if let Some(group) = mapped_group(
+        items,
+        "透明度",
+        &[("透明度", "透明度", 0.0, "0.00")],
+        selected_items,
+    ) {
+        groups.push(group);
     }
 
     ensure!(
@@ -260,6 +266,34 @@ mod tests {
         assert_eq!(plan.groups[0].effect_name, "座標");
         assert_eq!(plan.groups[0].values, [("X".into(), "12.00".into())]);
         assert_eq!(plan.groups[0].resets, [("X".into(), "0.00".into())]);
+    }
+
+    #[test]
+    fn scale_group_is_planned_before_opacity() {
+        let values = BTreeMap::from([
+            ("X".into(), item("12.00", 12.0, false)),
+            ("拡大率".into(), item("125.000", 125.0, false)),
+            ("透明度".into(), item("5.00", 5.0, false)),
+        ]);
+        let plan = plan(&values, true).unwrap();
+        assert_eq!(
+            plan.groups
+                .iter()
+                .map(|group| group.effect_name.as_str())
+                .collect::<Vec<_>>(),
+            ["座標", "拡大率", "透明度"]
+        );
+    }
+
+    #[test]
+    fn animated_aspect_reports_why_it_cannot_be_separated() {
+        let values = BTreeMap::from([("縦横比".into(), item("-20.000", -20.0, true))]);
+        let plan = plan(&values, true).unwrap();
+        assert!(plan.groups.is_empty());
+        assert_eq!(
+            plan.skipped,
+            ["縦横比に移動方法が設定されているため分離できません"]
+        );
     }
 
     #[test]

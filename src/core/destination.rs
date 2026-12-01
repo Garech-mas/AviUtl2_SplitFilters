@@ -51,22 +51,27 @@ pub fn split_alias(
     snapshot: &ObjectSnapshot,
     selected: &[alias::AliasSection],
 ) -> anyhow::Result<String> {
-    ensure!(!selected.is_empty(), "分離対象のフィルタ効果がありません");
     let parsed = alias::parse(&snapshot.alias)?;
+    split_alias_parsed(destination, snapshot, selected, &parsed)
+}
+
+/// 解析済みエイリアスを受け取る版（再解析の回避用）。
+pub fn split_alias_parsed(
+    destination: Destination,
+    snapshot: &ObjectSnapshot,
+    selected: &[alias::AliasSection],
+    parsed: &alias::ParsedAlias,
+) -> anyhow::Result<String> {
+    ensure!(!selected.is_empty(), "分離対象のフィルタ効果がありません");
+    // 組み立ては alias::compose に一本化する（以前は同じ処理をここに再実装していた）。
     let prefix: &[&str] = match destination {
-        Destination::FilterEffect => {
-            let mut output = parsed.header;
-            for (index, section) in selected.iter().enumerate() {
-                output.push_str(&section.with_index(index));
-            }
-            return Ok(output);
-        }
+        Destination::FilterEffect => return Ok(alias::compose(&parsed.header, &[], selected)),
         Destination::GroupControl => &[
             "effect.name=グループ制御\r\nX=0.00\r\nY=0.00\r\nZ=0.00\r\nGroup=1\r\nX軸回転=0.00\r\nY軸回転=0.00\r\nZ軸回転=0.00\r\n拡大率=100.000\r\n対象レイヤー数=1\r\n",
         ],
         Destination::ImageComposite => {
             ensure!(
-                snapshot.video,
+                snapshot.supports_video(),
                 "画像合成は映像を含まないオブジェクトに使用できません"
             );
             &[
@@ -76,30 +81,29 @@ pub fn split_alias(
         }
     };
 
-    let mut output = parsed.header;
-    for (index, section) in prefix.iter().enumerate() {
-        output.push_str(&format!("[Object.{index}]\r\n{section}"));
-    }
-    for (index, section) in selected.iter().enumerate() {
-        output.push_str(&section.with_index(prefix.len() + index));
-    }
-    Ok(output)
+    Ok(alias::compose(&parsed.header, prefix, selected))
 }
 
 pub fn group_control_audio_alias(
     snapshot: &ObjectSnapshot,
     selected: &[alias::AliasSection],
+    target_layer_count: usize,
+) -> anyhow::Result<String> {
+    let parsed = alias::parse(&snapshot.alias)?;
+    group_control_audio_alias_parsed(selected, target_layer_count, &parsed)
+}
+
+/// 解析済みエイリアスを受け取る版（再解析の回避用）。
+pub fn group_control_audio_alias_parsed(
+    selected: &[alias::AliasSection],
+    target_layer_count: usize,
+    parsed: &alias::ParsedAlias,
 ) -> anyhow::Result<String> {
     ensure!(!selected.is_empty(), "分離対象のフィルタ効果がありません");
-    let parsed = alias::parse(&snapshot.alias)?;
-    let mut output = parsed.header;
-    output.push_str(
-        "[Object.0]\r\neffect.name=グループ制御(音声)\r\n音量=100.00\r\n左右=0.00\r\n対象レイヤー数=1\r\n",
+    let prefix = format!(
+        "effect.name=グループ制御(音声)\r\n音量=100.00\r\n左右=0.00\r\n対象レイヤー数={target_layer_count}\r\n"
     );
-    for (index, section) in selected.iter().enumerate() {
-        output.push_str(&section.with_index(index + 1));
-    }
-    Ok(output)
+    Ok(alias::compose(&parsed.header, &[prefix.as_str()], selected))
 }
 
 pub fn validate_media_support(
@@ -109,15 +113,24 @@ pub fn validate_media_support(
 ) -> anyhow::Result<()> {
     ensure!(!selected.is_empty(), "分離対象のフィルタ効果がありません");
     let supports_destination = |effect: &EffectEntry| match destination {
-        Destination::FilterEffect => effect.supports_filter || effect.supports_camera,
-        Destination::GroupControl => {
-            (snapshot.video && effect.supports_video)
-                || (snapshot.audio && effect.supports_audio)
-                || (!snapshot.video
-                    && !snapshot.audio
-                    && (effect.supports_video || effect.supports_audio))
+        // フィルタ効果オブジェクトには、元オブジェクトが扱えるメディア向けの
+        // フィルタも置ける。「縁取り」「振動」のように EFFECT_FLAG_VIDEO のみで
+        // as_filter を持たないフィルタを弾いてしまうため、メディア対応でも判定する。
+        // カメラ効果は従来どおり無条件で許可する。
+        Destination::FilterEffect => {
+            effect.flags.as_filter
+                || effect.flags.camera
+                || (snapshot.supports_video() && effect.flags.video)
+                || (snapshot.supports_audio() && effect.flags.audio)
         }
-        Destination::ImageComposite => snapshot.video && effect.supports_video,
+        Destination::GroupControl => {
+            (snapshot.supports_video() && effect.flags.video)
+                || (snapshot.supports_audio() && effect.flags.audio)
+                || (!snapshot.supports_video()
+                    && !snapshot.supports_audio()
+                    && (effect.flags.video || effect.flags.audio))
+        }
+        Destination::ImageComposite => snapshot.supports_video() && effect.flags.video,
     };
     for effect in selected {
         if !supports_destination(effect) {
@@ -145,7 +158,23 @@ pub fn valid_frame_range(snapshot: &ObjectSnapshot) -> anyhow::Result<FrameRange
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::ObjectFlags;
+    use aviutl2::generic::{EffectFlag, EffectType};
+    use crate::core::model::ObjectSnapshot;
+
+    fn make_effect(kind: EffectType, video: bool, audio: bool, filter: bool, camera: bool) -> EffectEntry {
+        let bits = (video as i32)
+            | ((audio as i32) << 1)
+            | ((filter as i32) << 2)
+            | ((camera as i32) << 3);
+        EffectEntry {
+            index: 0,
+            name: "Filter".into(),
+            effect_type: kind,
+            flags: EffectFlag::from_bits(bits),
+            enabled: true,
+            locked: false,
+        }
+    }
 
     fn snapshot(video: bool, audio: bool) -> ObjectSnapshot {
         ObjectSnapshot {
@@ -153,37 +182,13 @@ mod tests {
             start: 5,
             end: 15,
             alias: "[Object]\r\n[Object.0]\r\neffect.name=Filter\r\ncustom=kept\r\n".into(),
-            effects: Vec::new(),
-            name: None,
-            layer_locked: false,
-            flags: ObjectFlags::default(),
-            video,
-            audio,
+            effects: vec![make_effect(EffectType::Input, video, audio, true, false)],
             section_count: 1,
         }
     }
 
     fn selected(snapshot: &ObjectSnapshot) -> Vec<alias::AliasSection> {
         alias::parse(&snapshot.alias).unwrap().sections
-    }
-
-    fn effect(
-        supports_video: bool,
-        supports_audio: bool,
-        supports_filter: bool,
-        supports_camera: bool,
-    ) -> EffectEntry {
-        EffectEntry {
-            index: 0,
-            name: "Filter".into(),
-            kind: crate::core::model::EffectKind::Filter,
-            enabled: true,
-            locked: false,
-            supports_video,
-            supports_audio,
-            supports_filter,
-            supports_camera,
-        }
     }
 
     #[test]
@@ -203,8 +208,11 @@ mod tests {
     #[test]
     fn audio_group_control_fallback_is_adjacent_to_selected_filters() {
         let snapshot = snapshot(false, true);
-        let audio_alias = group_control_audio_alias(&snapshot, &selected(&snapshot)).unwrap();
+        let audio_alias = group_control_audio_alias(&snapshot, &selected(&snapshot), 1).unwrap();
         assert!(audio_alias.contains("[Object.0]\r\neffect.name=グループ制御(音声)\r\n"));
+        assert!(audio_alias.contains("対象レイヤー数=1\r\n"));
+        let dual_audio_alias = group_control_audio_alias(&snapshot, &selected(&snapshot), 2).unwrap();
+        assert!(dual_audio_alias.contains("対象レイヤー数=2\r\n"));
         assert!(audio_alias.contains("[Object.1]\r\neffect.name=Filter\r\ncustom=kept\r\n"));
     }
 
@@ -215,44 +223,44 @@ mod tests {
     }
 
     #[test]
-    fn group_control_accepts_a_supported_media_type_on_video_and_audio_objects() {
+    fn media_validation_uses_native_flags() {
+        let snapshot = snapshot(false, true);
+        let audio_filter = make_effect(EffectType::Filter, false, true, true, false);
+        let video_filter = make_effect(EffectType::Filter, true, false, true, false);
+        assert!(validate_media_support(Destination::GroupControl, &[audio_filter], &snapshot).is_ok());
+        assert!(validate_media_support(Destination::GroupControl, &[video_filter], &snapshot).is_err());
+    }
+    #[test]
+    fn group_control_accepts_supported_video_and_audio_filters() {
         let snapshot = snapshot(true, true);
-        assert!(
-            validate_media_support(
-                Destination::GroupControl,
-                &[effect(true, false, false, false)],
-                &snapshot
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_media_support(
-                Destination::GroupControl,
-                &[effect(false, true, false, false)],
-                &snapshot
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_media_support(
-                Destination::GroupControl,
-                &[effect(false, false, false, false)],
-                &snapshot
-            )
-            .is_err()
-        );
+        let video_filter = make_effect(EffectType::Filter, true, false, false, false);
+        let audio_filter = make_effect(EffectType::Filter, false, true, false, false);
+        let unsupported = make_effect(EffectType::Filter, false, false, false, false);
+        assert!(validate_media_support(Destination::GroupControl, &[video_filter], &snapshot).is_ok());
+        assert!(validate_media_support(Destination::GroupControl, &[audio_filter], &snapshot).is_ok());
+        assert!(validate_media_support(Destination::GroupControl, &[unsupported], &snapshot).is_err());
+    }
+
+    #[test]
+    fn video_only_filters_can_be_separated_to_filter_effect_objects() {
+        // 「縁取り」「振動」相当: EFFECT_FLAG_VIDEO のみ (as_filter なし)
+        let video_snapshot = snapshot(true, false);
+        let edge = make_effect(EffectType::Filter, true, false, false, false);
+        assert!(validate_media_support(Destination::FilterEffect, &[edge], &video_snapshot).is_ok());
+        // 映像を含まないオブジェクトへの映像フィルタは従来どおり不可
+        let audio_snapshot = snapshot(false, true);
+        let edge = make_effect(EffectType::Filter, true, false, false, false);
+        assert!(validate_media_support(Destination::FilterEffect, &[edge], &audio_snapshot).is_err());
+        // 音声のみフィルタも音声オブジェクトからは分離できる
+        let audio_filter = make_effect(EffectType::Filter, false, true, false, false);
+        assert!(validate_media_support(Destination::FilterEffect, &[audio_filter], &audio_snapshot).is_ok());
     }
 
     #[test]
     fn camera_effects_can_be_separated_to_filter_effect_objects() {
         let snapshot = snapshot(true, false);
-        assert!(
-            validate_media_support(
-                Destination::FilterEffect,
-                &[effect(false, false, false, true)],
-                &snapshot
-            )
-            .is_ok()
-        );
+        let camera_filter = make_effect(EffectType::Filter, false, false, false, true);
+        assert!(validate_media_support(Destination::FilterEffect, &[camera_filter], &snapshot).is_ok());
     }
+
 }

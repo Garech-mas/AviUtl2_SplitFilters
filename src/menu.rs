@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use anyhow::Context as _;
+
 use aviutl2::generic::{EffectFlag, EffectItemType, EffectType, HostAppHandle, ObjectHandle};
 
 use crate::{
@@ -216,12 +218,20 @@ fn execute_action(single_object: Option<ObjectHandle>, action: MenuAction) -> an
                 selected
             }
         };
-        anyhow::ensure!(
-            !objects.is_empty(),
-            aviutl2::config::translate("対象のオブジェクトがありません")
-        );
+        if objects.is_empty() {
+            // 対象がないのは異常ではないので、エラーではなく情報ログで正常終了する。
+            tracing::info!(
+                "{}",
+                aviutl2::config::translate("対象のオブジェクトがありません")
+            );
+            return Ok(());
+        }
 
-        let port = AviUtl2Port::new(edit, effects, effect_items);
+        let port = AviUtl2Port::new(
+            edit,
+            effects.iter().map(|(name, _, _)| name.clone()),
+            effect_items,
+        );
         pipeline::order_objects(&port, &mut objects)?;
         let summary = match action {
             MenuAction::Separate(request) => pipeline::execute(&port, &objects, &request),
@@ -303,7 +313,7 @@ fn resolve_trackbar_items(
     );
     let item_definitions = EDIT_HANDLE
         .get_effect_items(effect_name)
-        .map_err(|error| anyhow::anyhow!("エイリアスの設定項目を取得できません: {error}"))?;
+        .with_context(|| "エイリアスの設定項目を取得できません".to_string())?;
     let definition = item_definitions
         .iter()
         .find(|definition| definition.name == item)
@@ -318,10 +328,10 @@ fn resolve_trackbar_items(
 
     let alias_group = EDIT_HANDLE
         .get_effect_item_group_names(effect_name, item)
-        .map_err(|error| anyhow::anyhow!("エイリアスのグループ定義を取得できません: {error}"))?;
+        .with_context(|| "エイリアスのグループ定義を取得できません".to_string())?;
     let track_info = edit
         .get_object_track_info(object, effect_name, same_name_index, item)
-        .map_err(|error| anyhow::anyhow!("トラックバー情報を取得できません: {error}"))?;
+        .with_context(|| "トラックバー情報を取得できません".to_string())?;
     let selected_items = if let Some(alias_names) = alias_group {
         anyhow::ensure!(!alias_names.is_empty(), "エイリアスのグループ定義が空です");
         let Some(group_name) = track_info.group_name.as_deref() else {
@@ -329,7 +339,7 @@ fn resolve_trackbar_items(
         };
         let names = edit
             .get_object_track_group_names(object, effect_name, same_name_index, group_name)
-            .map_err(|error| anyhow::anyhow!("トラックバーグループを取得できません: {error}"))?;
+            .with_context(|| "トラックバーグループを取得できません".to_string())?;
         let alias_set = alias_names.iter().collect::<HashSet<_>>();
         let object_set = names.iter().collect::<HashSet<_>>();
         anyhow::ensure!(
@@ -369,6 +379,8 @@ fn effect_catalog(include_basic_items: bool) -> anyhow::Result<EffectCatalog> {
         .into_iter()
         .map(|effect| (effect.name, effect.effect_type, effect.flag))
         .collect::<Vec<_>>();
+
+    // エフェクト種別の判定には常に一覧が必要。設定項目の取得だけを必要時に限定する。
     if !include_basic_items {
         return Ok(EffectCatalog {
             effects,
@@ -388,7 +400,7 @@ fn effect_catalog(include_basic_items: bool) -> anyhow::Result<EffectCatalog> {
         }
         let items = EDIT_HANDLE
             .get_effect_items(name)
-            .map_err(|error| anyhow::anyhow!("{name}の設定項目を取得できません: {error}"))?
+            .with_context(|| format!("{name}の設定項目を取得できません"))?
             .into_iter()
             .map(|item| item.name)
             .collect();

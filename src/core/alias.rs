@@ -85,7 +85,16 @@ pub fn plan_split(
     snapshot: &ObjectSnapshot,
     selection: &Selection,
 ) -> anyhow::Result<SplitAliases> {
-    let parsed = parse(&snapshot.alias)?;
+    plan_split_parsed(snapshot, selection, parse(&snapshot.alias)?)
+}
+
+/// 解析済みエイリアスを受け取る版。同一エイリアスを複数回使う呼び出し側
+/// （pipeline の分離処理など）が再解析を避けるために使う。
+pub fn plan_split_parsed(
+    snapshot: &ObjectSnapshot,
+    selection: &Selection,
+    parsed: ParsedAlias,
+) -> anyhow::Result<SplitAliases> {
     ensure!(
         parsed.sections.len() == snapshot.effects.len(),
         "エフェクト一覧とエイリアスの項目数が一致しません"
@@ -124,8 +133,31 @@ pub fn plan_split(
             .iter()
             .map(|section| section.effect_name.clone())
             .collect(),
-        selected_sections: extracted_sections.into_iter().cloned().collect(),
+        selected_sections: extracted_sections
+            .into_iter()
+            .map(|section| AliasSection {
+                effect_name: section.effect_name.clone(),
+                body: ungroup_body(&section.body),
+            })
+            .collect(),
     })
+}
+
+/// 分離先のフィルタはトラックバーのグループ化を解除する（Group=0）。
+/// 元オブジェクトでのグループ番号は、分離先では元のグループ相手がいないため
+/// 意味を持たない（実機テスト C-1-6 の要望）。
+fn ungroup_body(body: &str) -> String {
+    let mut result = String::with_capacity(body.len());
+    for line in body.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\r', '\n']);
+        if content.split_once('=').is_some_and(|(key, _)| key == "Group") {
+            result.push_str("Group=0");
+            result.push_str(&line[content.len()..]);
+        } else {
+            result.push_str(line);
+        }
+    }
+    result
 }
 
 pub fn compose(header: &str, prefix_sections: &[&str], sections: &[AliasSection]) -> String {
@@ -148,7 +180,11 @@ fn rebuild(header: &str, sections: &[AliasSection], selected: &[bool], extracted
             continue;
         }
         alias.push_str(&format!("[Object.{output_index}]"));
-        alias.push_str(&section.body);
+        if extracted {
+            alias.push_str(&ungroup_body(&section.body));
+        } else {
+            alias.push_str(&section.body);
+        }
         output_index += 1;
     }
     alias
@@ -157,7 +193,41 @@ fn rebuild(header: &str, sections: &[AliasSection], selected: &[bool], extracted
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::{EffectEntry, EffectKind};
+    use crate::core::model::EffectEntry;
+
+    #[test]
+    fn extracted_sections_have_trackbar_group_cleared() {
+        let alias = "[Object]\r\n[Object.0]\r\neffect.name=A\r\nGroup=2\r\nvalue=1\r\n[Object.1]\r\neffect.name=B\r\nGroup=3\r\nitem=1\r\n";
+        let snapshot = ObjectSnapshot {
+            layer: 0,
+            start: 0,
+            end: 10,
+            alias: alias.into(),
+            effects: ["A", "B"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, name)| EffectEntry {
+                    index,
+                    name: name.into(),
+                    effect_type: aviutl2::generic::EffectType::Filter,
+                    enabled: true,
+                    locked: false,
+                    flags: aviutl2::generic::EffectFlag::from_bits(7),
+                })
+                .collect(),
+            section_count: 1,
+        };
+        let split = plan_split(&snapshot, &Selection(vec![1])).unwrap();
+        // 分離先は Group=0 に解除される
+        assert!(split.extracted.contains("Group=0"));
+        assert!(!split.extracted.contains("Group=3"));
+        assert_eq!(
+            split.selected_sections[0].with_index(0),
+            "[Object.0]\r\neffect.name=B\r\nGroup=0\r\nitem=1\r\n"
+        );
+        // 元に残る側はグループ番号を保持する
+        assert!(split.retained.contains("Group=2"));
+    }
 
     #[test]
     fn split_reindexes_sections_without_reformatting_their_contents() {
@@ -173,20 +243,12 @@ mod tests {
                 .map(|(index, name)| EffectEntry {
                     index,
                     name: name.into(),
-                    kind: EffectKind::Filter,
+                    effect_type: aviutl2::generic::EffectType::Filter,
                     enabled: true,
                     locked: false,
-                    supports_video: true,
-                    supports_audio: true,
-                    supports_filter: true,
-                    supports_camera: false,
+                    flags: aviutl2::generic::EffectFlag::from_bits((true as i32) | ((true as i32) << 1) | ((true as i32) << 2) | ((false as i32) << 3)),
                 })
                 .collect(),
-            name: None,
-            layer_locked: false,
-            flags: Default::default(),
-            video: true,
-            audio: false,
             section_count: 1,
         };
         let split = plan_split(&snapshot, &Selection(vec![1])).unwrap();

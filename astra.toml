@@ -14,7 +14,7 @@ run = "cargo build --release"
 
 # DLLを SplitFilters.aux2 という名前でコピー
 [tasks.rename]
-shell = "powershell"
+shell = "pwsh"
 run = """
 New-Item -ItemType Directory -Force -Path "${{ BUILD_DIR }}/${{ BUILD_TYPE }}" | Out-Null
 Copy-Item -LiteralPath "target/release/aviutl2_splitfilters.dll" -Destination "${{ BUILD_DIR }}/${{ BUILD_TYPE }}/SplitFilters.aux2" -Force
@@ -22,7 +22,7 @@ Copy-Item -LiteralPath "target/release/aviutl2_splitfilters.dll" -Destination "$
 
 # README.md を README.txt という名前でコピー
 [tasks.copy_readme]
-shell = "powershell"
+shell = "pwsh"
 run = """
 New-Item -ItemType Directory -Force -Path "${{ BUILD_DIR }}/${{ BUILD_TYPE }}" | Out-Null
 Copy-Item -LiteralPath "README.md" -Destination "${{ BUILD_DIR }}/${{ BUILD_TYPE }}/README.txt" -Force

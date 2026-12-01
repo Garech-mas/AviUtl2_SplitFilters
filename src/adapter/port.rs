@@ -1,5 +1,5 @@
 use crate::core::{
-    model::{ObjectFlags, ObjectSnapshot},
+    model::ObjectSnapshot,
     placement::FrameRange,
 };
 
@@ -8,6 +8,19 @@ pub trait EditorPort {
     type Effect: Copy;
 
     fn inspect(&self, object: Self::Object) -> anyhow::Result<ObjectSnapshot>;
+    fn inspect_with_effects(
+        &self,
+        object: Self::Object,
+    ) -> anyhow::Result<(ObjectSnapshot, Vec<Self::Effect>)> {
+        Ok((self.inspect(object)?, self.effect_handles(object)?))
+    }
+    /// 既定実装は inspect() 経由で全情報を取得するため割高。
+    /// 位置だけを安く取得できる実装側は必ずオーバーライドすること
+    /// （AviUtl2Port はオーバーライド済み）。
+    fn object_position(&self, object: Self::Object) -> anyhow::Result<(usize, usize)> {
+        let snapshot = self.inspect(object)?;
+        Ok((snapshot.layer, snapshot.start))
+    }
     fn effect_available(&self, name: &str) -> bool;
     fn effect_item_available(&self, effect: &str, item: &str) -> bool;
     fn all_objects(&self) -> anyhow::Result<Vec<Self::Object>>;
@@ -23,7 +36,6 @@ pub trait EditorPort {
         range: FrameRange,
         ignore: Option<Self::Object>,
     ) -> anyhow::Result<bool>;
-    fn get_layer_lock(&self, layer: usize) -> anyhow::Result<bool>;
     fn create_from_alias(
         &self,
         alias: &str,
@@ -58,15 +70,8 @@ pub trait EditorPort {
         index: usize,
     ) -> anyhow::Result<()>;
     fn delete_object(&self, object: Self::Object) -> anyhow::Result<()>;
+    fn set_object_name_default(&self, object: Self::Object) -> anyhow::Result<()>;
     fn move_object(&self, object: Self::Object, layer: usize, start: usize) -> anyhow::Result<()>;
-    fn set_object_metadata(
-        &self,
-        object: Self::Object,
-        name: Option<&str>,
-        flags: ObjectFlags,
-    ) -> anyhow::Result<()>;
-    fn set_layer_lock(&self, layer: usize, locked: bool) -> anyhow::Result<()>;
-    fn set_object_name(&self, object: Self::Object, name: Option<&str>) -> anyhow::Result<()>;
     fn delete_effect(&self, object: Self::Object, effect: Self::Effect) -> anyhow::Result<()>;
     fn focus(&self, object: Self::Object) -> anyhow::Result<()>;
 }
@@ -75,13 +80,10 @@ pub fn assert_effect_order(
     actual_names: &[String],
     expected_names: &[String],
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        actual_names.len() == expected_names.len(),
-        "エフェクト一覧とエイリアスの項目数が一致しません"
-    );
+    // Vec の等価比較は長さの不一致も検出するので、項目数の事前チェックは冗長だった。
     anyhow::ensure!(
         actual_names == expected_names,
-        "エフェクト一覧とエイリアスの順序が一致しません"
+        "エフェクト一覧とエイリアスの項目数または順序が一致しません"
     );
     Ok(())
 }

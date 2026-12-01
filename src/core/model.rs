@@ -1,23 +1,14 @@
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EffectKind {
-    Filter,
-    Input,
-    SceneChange,
-    Control,
-    Output,
-}
+use aviutl2::generic::{EffectFlag, EffectType};
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectEntry {
     pub index: usize,
     pub name: String,
-    pub kind: EffectKind,
+    pub effect_type: EffectType,
+    pub flags: EffectFlag,
     pub enabled: bool,
     pub locked: bool,
-    pub supports_video: bool,
-    pub supports_audio: bool,
-    pub supports_filter: bool,
-    pub supports_camera: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,20 +24,29 @@ pub struct ObjectSnapshot {
     pub end: usize,
     pub alias: String,
     pub effects: Vec<EffectEntry>,
-    pub name: Option<String>,
-    pub layer_locked: bool,
-    pub flags: ObjectFlags,
-    pub video: bool,
-    pub audio: bool,
     pub section_count: usize,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ObjectFlags {
-    pub group: bool,
-    pub camera: bool,
-    pub clipping: bool,
-    pub clipping_upper: bool,
+impl ObjectSnapshot {
+    /// 2つ目が Output ならそのフラグを使い、それ以外または存在しない場合は1つ目を使う。
+    fn supports_flag(&self, supports: fn(&EffectFlag) -> bool) -> bool {
+        match self.effects.get(1) {
+            Some(second) if second.effect_type == EffectType::Output => supports(&second.flags),
+            _ => self.effects.first().is_some_and(|first| supports(&first.flags)),
+        }
+    }
+
+    pub fn supports_video(&self) -> bool {
+        self.supports_flag(|flags| flags.video)
+    }
+
+    pub fn supports_audio(&self) -> bool {
+        self.supports_flag(|flags| flags.audio)
+    }
+
+    pub fn supports_camera(&self) -> bool {
+        self.supports_flag(|flags| flags.camera)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
