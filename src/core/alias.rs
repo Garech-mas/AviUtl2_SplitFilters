@@ -31,28 +31,29 @@ pub struct SplitAliases {
 pub fn parse(alias: &str) -> anyhow::Result<ParsedAlias> {
     let mut starts = Vec::new();
     for (index, _) in alias.match_indices("[Object.") {
+        // 行頭の [Object. 以外を無視
         if index != 0 && alias.as_bytes().get(index - 1) != Some(&b'\n') {
             continue;
         }
         let end = alias[index..]
             .find(']')
             .map(|offset| index + offset)
-            .context("エイリアスのObject見出しが不正です")?;
+            .context("")?;
         let object_index = alias[index + "[Object.".len()..end]
             .parse::<usize>()
-            .context("エイリアスのObject番号が不正です")?;
+            .context("")?;
         starts.push((index, end + 1, object_index));
     }
     ensure!(
         !starts.is_empty(),
-        "オブジェクトのエイリアスを解析できません"
+        ""
     );
 
     let mut sections = Vec::with_capacity(starts.len());
     for (position, &(start, header_end, index)) in starts.iter().enumerate() {
         ensure!(
             index == position,
-            "エイリアスのObject番号が連続していません"
+            ""
         );
         let end = starts
             .get(position + 1)
@@ -63,7 +64,7 @@ pub fn parse(alias: &str) -> anyhow::Result<ParsedAlias> {
         let effect_name = raw
             .lines()
             .find_map(|line| line.strip_prefix("effect.name="))
-            .context("エイリアスにeffect.nameがありません")?
+            .context("")?
             .to_string();
         sections.push(AliasSection {
             effect_name,
@@ -76,7 +77,7 @@ pub fn parse(alias: &str) -> anyhow::Result<ParsedAlias> {
         header
             .lines()
             .any(|line| line.trim_end_matches('\r') == "[Object]"),
-        "エイリアスにObjectヘッダーがありません"
+        ""
     );
     Ok(ParsedAlias { header, sections })
 }
@@ -97,12 +98,12 @@ pub fn plan_split_parsed(
 ) -> anyhow::Result<SplitAliases> {
     ensure!(
         parsed.sections.len() == snapshot.effects.len(),
-        "エフェクト一覧とエイリアスの項目数が一致しません"
+        ""
     );
     for (index, (effect, section)) in snapshot.effects.iter().zip(&parsed.sections).enumerate() {
         ensure!(
             effect.index == index && effect.name == section.effect_name,
-            "エフェクト一覧とエイリアスの順序が一致しません"
+            ""
         );
     }
 
@@ -110,8 +111,8 @@ pub fn plan_split_parsed(
     for &index in &selection.0 {
         let selected_slot = selected
             .get_mut(index)
-            .context("抽出対象のエフェクト位置が不正です")?;
-        ensure!(!*selected_slot, "抽出対象のエフェクトが重複しています");
+            .context("")?;
+        ensure!(!*selected_slot, "");
         *selected_slot = true;
     }
 
@@ -123,7 +124,7 @@ pub fn plan_split_parsed(
         .collect::<Vec<_>>();
     ensure!(
         !extracted_sections.is_empty(),
-        "分離対象のフィルタ効果がありません"
+        "分離できるフィルタ効果がありません。"
     );
 
     Ok(SplitAliases {

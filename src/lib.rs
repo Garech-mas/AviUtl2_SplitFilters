@@ -20,7 +20,7 @@ impl GenericPlugin for SplitFilters {
             } else {
                 aviutl2::tracing::Level::INFO
             })
-            .event_format(aviutl2::logger::AviUtl2Formatter)
+            .event_format(report::MessageOnlyFormatter)
             .with_writer(aviutl2::logger::AviUtl2LogWriter)
             .init();
 

@@ -23,13 +23,13 @@ pub fn resolve(
     let first_movable = additional_effect_start_index(&snapshot.effects, purpose);
     ensure!(
         first_movable < snapshot.effects.len(),
-        "分離できるフィルタ効果がありません"
+        "分離できるフィルタ効果がありません。"
     );
 
     let anchor_position = match scope {
         Scope::All | Scope::First => None,
         _ => {
-            let anchor = anchor.context("フィルタの指定がありません")?;
+            let anchor = anchor.context("")?;
             let mut same_name_index = 0;
             Some(
                 snapshot
@@ -43,7 +43,7 @@ pub fn resolve(
                         same_name_index += 1;
                         matches
                     })
-                    .context("指定されたフィルタが見つかりません")?,
+                    .context("")?,
             )
         }
     };
@@ -66,7 +66,7 @@ pub fn resolve(
     // 基底フィルタの許容判定は「可動範囲では空」になるケース（基底のみ指定など）でも
     // 必要なので、空チェックは許容判定の後に行う。
     let indices = include_base_filter_if_remains(snapshot, scope, anchor_position, purpose, indices);
-    ensure!(!indices.is_empty(), "分離対象のフィルタ効果がありません");
+    ensure!(!indices.is_empty(), "分離できるフィルタ効果がありません。");
     Ok(Selection(indices))
 }
 

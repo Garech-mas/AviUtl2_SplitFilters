@@ -126,7 +126,7 @@ pub fn plan_selected(
                 selected_items.is_none_or(|selected| selected.contains(*item))
                     && !default_or_missing(value(items, item), 0.0)
             }) {
-                skipped.push("回転中心@Basic_Sが未導入のため中心XYZを分離できません".into());
+                skipped.push("Basic_Sが未導入のため中心XYZを分離できません。".into());
             }
             continue;
         }
@@ -145,7 +145,7 @@ pub fn plan_selected(
     if aspect_selected && !aspect_default && aspect_movable {
         // 移動方法つきの縦横比は変換して移せない。理由を残さないと
         // 「分離する基本効果がありません」という誤解を招くメッセージになる。
-        skipped.push("縦横比に移動方法が設定されているため分離できません".into());
+        skipped.push("縦横比に移動方法が設定されているため分離できません。".into());
     }
     if (scale_selected && !scale_default) || (aspect_selected && !aspect_default && !aspect_movable)
     {
@@ -183,15 +183,13 @@ pub fn plan_selected(
 
     ensure!(
         groups.iter().all(|group| !group.values.is_empty()),
-        "基本効果の値を計画できません"
+        ""
     );
     Ok(BasicPlan { groups, skipped })
 }
 
 pub fn parse_numeric_value(raw: &str) -> anyhow::Result<f64> {
-    raw.trim()
-        .parse::<f64>()
-        .with_context(|| format!("数値として解釈できません: {raw}"))
+    raw.trim().parse::<f64>().with_context(|| "")
 }
 
 #[cfg(test)]
@@ -292,7 +290,7 @@ mod tests {
         assert!(plan.groups.is_empty());
         assert_eq!(
             plan.skipped,
-            ["縦横比に移動方法が設定されているため分離できません"]
+            ["縦横比に移動方法が設定されているため分離できません。"]
         );
     }
 

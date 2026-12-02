@@ -66,7 +66,7 @@ pub fn append_selected(
     }
     ensure!(
         !moved_names.is_empty(),
-        "結合対象のフィルタ効果がありません"
+        ""
     );
 
     let mut rebuilt = target_alias.header;
@@ -88,7 +88,7 @@ pub fn can_delete_source(snapshot: &ObjectSnapshot, selection: &[usize]) -> anyh
     );
     ensure!(
         movable_start <= parsed.sections.len(),
-        "オブジェクト構造が不正です"
+        ""
     );
     let expected_len = parsed.sections.len() - movable_start;
     Ok(selection.len() == expected_len
@@ -106,7 +106,7 @@ pub fn selected_indices(
     let selection = super::scope::resolve(snapshot, scope, anchor, super::model::Purpose::Merge)?;
     ensure!(
         !selection.0.is_empty(),
-        "結合対象のフィルタ効果がありません"
+        ""
     );
     Ok(selection.0)
 }

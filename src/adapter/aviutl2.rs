@@ -41,7 +41,7 @@ impl<'a> AviUtl2Port<'a> {
         let effects = self.edit.get_effects(object)?;
         anyhow::ensure!(
             parsed.sections.len() == effects.len(),
-            "エフェクト一覧とエイリアスの項目数が一致しません"
+            ""
         );
 
         let mut entries = Vec::with_capacity(effects.len());
@@ -49,11 +49,12 @@ impl<'a> AviUtl2Port<'a> {
             let name = self.edit.get_effect_name(*effect)?;
             anyhow::ensure!(
                 name == section.effect_name,
-                "エフェクト一覧とエイリアスの順序が一致しません"
+                ""
             );
+            // このエラーはログに出さない（内部で使うだけ）ため、文言は持たない。
             anyhow::ensure!(
                 self.effects.contains(&name),
-                "エフェクト種別を判定できません: {name}"
+                ""
             );
             let (effect_type, flags) = self.edit.get_effect_type_flag(*effect)?;
             entries.push(EffectEntry {
@@ -82,6 +83,10 @@ impl<'a> AviUtl2Port<'a> {
 impl EditorPort for AviUtl2Port<'_> {
     type Object = ObjectHandle;
     type Effect = aviutl2::generic::EffectHandle;
+
+    fn object_name(&self, object: Self::Object) -> anyhow::Result<Option<String>> {
+        Ok(self.edit.get_object_name(object)?)
+    }
 
     fn effect_available(&self, name: &str) -> bool {
         self.effects.contains(name)
@@ -199,7 +204,7 @@ impl EditorPort for AviUtl2Port<'_> {
         assert_effect_order(&names, &alias_names)?;
         anyhow::ensure!(
             names == expected_names,
-            "分離先のエフェクト名・順序が一致しません"
+            ""
         );
         Ok(())
     }

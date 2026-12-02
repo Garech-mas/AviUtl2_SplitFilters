@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Context as _;
 
 use aviutl2::generic::{EffectFlag, EffectItemType, EffectType, HostAppHandle, ObjectHandle};
 
@@ -183,11 +182,12 @@ const BASIC_TRACKBAR_ITEMS: &[&str] = &[
 ];
 
 fn log_execution(result: anyhow::Result<()>) {
-    if let Err(error) = result {
-        tracing::error!(
-            "{}{error:#}",
-            aviutl2::config::translate("フィルタ分離の処理に失敗しました: ")
-        );
+    if result.is_err() {
+        // ここに来るのはパイプライン実行前後の想定外エラーのみ。
+        // 詳細な原因は利用者向けには出さず、失敗したことだけを伝える。
+        // パイプライン内の失敗・Critical はサマリ側で既にログ済みのため、
+        // execute_action はそれらを Err として返さない（重複した ERROR を出さない）。
+        tracing::error!("{}", aviutl2::config::translate("処理に失敗しました。"));
     }
 }
 
@@ -222,7 +222,7 @@ fn execute_action(single_object: Option<ObjectHandle>, action: MenuAction) -> an
             // 対象がないのは異常ではないので、エラーではなく情報ログで正常終了する。
             tracing::info!(
                 "{}",
-                aviutl2::config::translate("対象のオブジェクトがありません")
+                aviutl2::config::translate("対象のオブジェクトがありません。")
             );
             return Ok(());
         }
@@ -242,13 +242,10 @@ fn execute_action(single_object: Option<ObjectHandle>, action: MenuAction) -> an
                 item,
             } => {
                 let [object] = objects.as_slice() else {
-                    anyhow::bail!(
-                        "{}",
-                        aviutl2::config::translate("トラックバー単位の処理対象を特定できません")
-                    );
+                    anyhow::bail!("");
                 };
                 let effect_type = trackbar_effect_type.ok_or_else(|| {
-                    anyhow::anyhow!("右クリックしたエフェクト種別を特定できません")
+                    anyhow::anyhow!("")
                 })?;
                 let selected_items = resolve_trackbar_items(
                     edit,
@@ -282,19 +279,10 @@ fn execute_action(single_object: Option<ObjectHandle>, action: MenuAction) -> an
         if summary.skipped > 0 || summary.failed > 0 {
             crate::report::warning_beep();
         }
-        if let Some(reason) = summary.critical {
-            anyhow::bail!("{}", aviutl2::config::translate(&reason));
-        }
-        if summary.failed > 0 {
-            anyhow::bail!(
-                "{}",
-                aviutl2::config::translate("{} 件の操作に失敗しました").replacen(
-                    "{}",
-                    &summary.failed.to_string(),
-                    1
-                )
-            );
-        }
+        // 失敗件数と Critical の理由は log_summary が既にログ出力している
+        // （Critical は ERROR 1回、件数はサマリの INFO）。
+        // ここで bail すると log_execution が同じ内容をもう一度 ERROR で出すため、
+        // サマリ済みの結果は正常終了として返す。
         Ok(())
     })?
 }
@@ -309,37 +297,37 @@ fn resolve_trackbar_items(
 ) -> anyhow::Result<HashSet<String>> {
     anyhow::ensure!(
         matches!(effect_type, EffectType::Output | EffectType::Control),
-        "標準描画またはグループ制御の基本効果トラックバーから実行してください"
+        ""
     );
     let item_definitions = EDIT_HANDLE
         .get_effect_items(effect_name)
-        .with_context(|| "エイリアスの設定項目を取得できません".to_string())?;
+        ?;
     let definition = item_definitions
         .iter()
         .find(|definition| definition.name == item)
-        .ok_or_else(|| anyhow::anyhow!("右クリックした項目がエイリアスにありません: {item}"))?;
+        .ok_or_else(|| anyhow::anyhow!(""))?;
     anyhow::ensure!(
         matches!(
             definition.item_type,
             EffectItemType::Number | EffectItemType::NumberGroup
         ),
-        "右クリックした項目はトラックバーではありません: {item}"
+        ""
     );
 
     let alias_group = EDIT_HANDLE
         .get_effect_item_group_names(effect_name, item)
-        .with_context(|| "エイリアスのグループ定義を取得できません".to_string())?;
+        ?;
     let track_info = edit
         .get_object_track_info(object, effect_name, same_name_index, item)
-        .with_context(|| "トラックバー情報を取得できません".to_string())?;
+        ?;
     let selected_items = if let Some(alias_names) = alias_group {
-        anyhow::ensure!(!alias_names.is_empty(), "エイリアスのグループ定義が空です");
+        anyhow::ensure!(!alias_names.is_empty(), "");
         let Some(group_name) = track_info.group_name.as_deref() else {
             return Ok(HashSet::from([item.to_string()]));
         };
         let names = edit
             .get_object_track_group_names(object, effect_name, same_name_index, group_name)
-            .with_context(|| "トラックバーグループを取得できません".to_string())?;
+            ?;
         let alias_set = alias_names.iter().collect::<HashSet<_>>();
         let object_set = names.iter().collect::<HashSet<_>>();
         anyhow::ensure!(
@@ -347,19 +335,19 @@ fn resolve_trackbar_items(
                 && names.len() == track_info.group_num
                 && track_info.group_index < names.len()
                 && names.iter().any(|name| name == item),
-            "トラックバーグループを一意に特定できません"
+            ""
         );
         anyhow::ensure!(
             alias_set.len() == alias_names.len()
                 && object_set.len() == names.len()
                 && alias_set == object_set,
-            "エイリアスとSDKのトラックバーグループが一致しません"
+            ""
         );
         names.into_iter().collect::<HashSet<_>>()
     } else {
         anyhow::ensure!(
             track_info.group_num == 1 && track_info.group_name.is_none(),
-            "トラックバーの所属グループを特定できません"
+            ""
         );
         HashSet::from([item.to_string()])
     };
@@ -368,7 +356,7 @@ fn resolve_trackbar_items(
         selected_items
             .iter()
             .all(|selected_item| BASIC_TRACKBAR_ITEMS.contains(&selected_item.as_str())),
-        "トラックバーグループに基本効果分離の対象外項目が含まれています"
+        ""
     );
     Ok(selected_items)
 }
@@ -400,7 +388,7 @@ fn effect_catalog(include_basic_items: bool) -> anyhow::Result<EffectCatalog> {
         }
         let items = EDIT_HANDLE
             .get_effect_items(name)
-            .with_context(|| format!("{name}の設定項目を取得できません"))?
+            ?
             .into_iter()
             .map(|item| item.name)
             .collect();

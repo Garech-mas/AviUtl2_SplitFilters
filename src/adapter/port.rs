@@ -21,6 +21,12 @@ pub trait EditorPort {
         let snapshot = self.inspect(object)?;
         Ok((snapshot.layer, snapshot.start))
     }
+    /// オブジェクト名（カスタム名）。標準名のオブジェクトでは None。
+    /// ログ表示用にオブジェクト名が必要な場合だけ使う想定で、
+    /// 既定では未対応（None）とする。
+    fn object_name(&self, _object: Self::Object) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
     fn effect_available(&self, name: &str) -> bool;
     fn effect_item_available(&self, effect: &str, item: &str) -> bool;
     fn all_objects(&self) -> anyhow::Result<Vec<Self::Object>>;
@@ -83,7 +89,7 @@ pub fn assert_effect_order(
     // Vec の等価比較は長さの不一致も検出するので、項目数の事前チェックは冗長だった。
     anyhow::ensure!(
         actual_names == expected_names,
-        "エフェクト一覧とエイリアスの項目数または順序が一致しません"
+        ""
     );
     Ok(())
 }

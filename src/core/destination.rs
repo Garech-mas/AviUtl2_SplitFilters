@@ -62,7 +62,7 @@ pub fn split_alias_parsed(
     selected: &[alias::AliasSection],
     parsed: &alias::ParsedAlias,
 ) -> anyhow::Result<String> {
-    ensure!(!selected.is_empty(), "分離対象のフィルタ効果がありません");
+    ensure!(!selected.is_empty(), "分離できるフィルタ効果がありません。");
     // 組み立ては alias::compose に一本化する（以前は同じ処理をここに再実装していた）。
     let prefix: &[&str] = match destination {
         Destination::FilterEffect => return Ok(alias::compose(&parsed.header, &[], selected)),
@@ -72,7 +72,8 @@ pub fn split_alias_parsed(
         Destination::ImageComposite => {
             ensure!(
                 snapshot.supports_video(),
-                "画像合成は映像を含まないオブジェクトに使用できません"
+                "{}",
+                image_composite_incompatible_message(snapshot)
             );
             &[
                 "effect.name=画像合成(オブジェクト)\r\n対象レイヤー数=1\r\n",
@@ -99,11 +100,60 @@ pub fn group_control_audio_alias_parsed(
     target_layer_count: usize,
     parsed: &alias::ParsedAlias,
 ) -> anyhow::Result<String> {
-    ensure!(!selected.is_empty(), "分離対象のフィルタ効果がありません");
+    ensure!(!selected.is_empty(), "分離できるフィルタ効果がありません。");
     let prefix = format!(
         "effect.name=グループ制御(音声)\r\n音量=100.00\r\n左右=0.00\r\n対象レイヤー数={target_layer_count}\r\n"
     );
     Ok(alias::compose(&parsed.header, &[prefix.as_str()], selected))
+}
+
+/// 出力先の表示名（翻訳済み）。
+pub fn destination_label(destination: Destination) -> String {
+    match destination {
+        Destination::FilterEffect => aviutl2::config::translate("フィルタ効果"),
+        // グループ制御はエフェクト名なので [Effect] セクションから取得する。
+        Destination::GroupControl => aviutl2::config::get_language_text("Effect", "グループ制御"),
+        Destination::ImageComposite => aviutl2::config::translate("画像合成"),
+    }
+}
+
+/// エフェクトフラグからメディア種別の表示名を作る（映像/音声/カメラ、複数は "/" 区切り）。
+/// EFFECT_FLAG_FILTER はメディア種別ではないため含めない。
+pub fn media_category_label(flags: &aviutl2::generic::EffectFlag) -> String {
+    let mut parts = Vec::new();
+    if flags.video {
+        parts.push(aviutl2::config::translate("映像"));
+    }
+    if flags.audio {
+        parts.push(aviutl2::config::translate("音声"));
+    }
+    if flags.camera {
+        parts.push(aviutl2::config::translate("カメラ"));
+    }
+    parts.join("/")
+}
+
+/// 「{出力先}に{種別}フィルタは結合できません」の形で非対応を伝える。
+/// 種別はフィルタ名ではなくエフェクトフラグから決める。
+fn incompatible_message(destination: Destination, effect: &EffectEntry) -> String {
+    aviutl2::config::translate("{}に{}フィルタは結合できません。")
+        .replacen("{}", &destination_label(destination), 1)
+        .replacen("{}", &media_category_label(&effect.flags), 1)
+}
+
+/// 画像合成が映像を含まないオブジェクトに使えない場合のメッセージ。
+/// 種別はオブジェクト側の対応メディア（音声/カメラ）から決める。
+fn image_composite_incompatible_message(snapshot: &ObjectSnapshot) -> String {
+    let mut parts = Vec::new();
+    if snapshot.supports_audio() {
+        parts.push(aviutl2::config::translate("音声"));
+    }
+    if snapshot.supports_camera() {
+        parts.push(aviutl2::config::translate("カメラ"));
+    }
+    aviutl2::config::translate("{}に{}フィルタは結合できません。")
+        .replacen("{}", &aviutl2::config::translate("画像合成"), 1)
+        .replacen("{}", &parts.join("/"), 1)
 }
 
 pub fn validate_media_support(
@@ -111,7 +161,7 @@ pub fn validate_media_support(
     selected: &[EffectEntry],
     snapshot: &ObjectSnapshot,
 ) -> anyhow::Result<()> {
-    ensure!(!selected.is_empty(), "分離対象のフィルタ効果がありません");
+    ensure!(!selected.is_empty(), "分離できるフィルタ効果がありません。");
     let supports_destination = |effect: &EffectEntry| match destination {
         // フィルタ効果オブジェクトには、元オブジェクトが扱えるメディア向けの
         // フィルタも置ける。「縁取り」「振動」のように EFFECT_FLAG_VIDEO のみで
@@ -134,11 +184,7 @@ pub fn validate_media_support(
     };
     for effect in selected {
         if !supports_destination(effect) {
-            anyhow::bail!(
-                "{}",
-                aviutl2::config::translate("出力先に対応しないフィルタです: {}")
-                    .replacen("{}", &effect.name, 1)
-            );
+            anyhow::bail!("{}", incompatible_message(destination, effect));
         }
     }
     Ok(())
@@ -147,7 +193,7 @@ pub fn validate_media_support(
 pub fn valid_frame_range(snapshot: &ObjectSnapshot) -> anyhow::Result<FrameRange> {
     ensure!(
         snapshot.start <= snapshot.end,
-        "オブジェクトのフレーム範囲が不正です"
+        ""
     );
     Ok(FrameRange {
         start: snapshot.start,

@@ -26,60 +26,62 @@ pub struct Summary {
     pub skipped: usize,
     pub failed: usize,
     pub warnings: usize,
-    pub critical: Option<String>,
+    /// 処理したオブジェクト数（サマリ表示の条件判定に使う）。
+    pub processed: usize,
+    /// Critical（処理を中断した失敗）が発生したか。
+    pub critical: bool,
+    /// 途中まで状態が変わった Critical か（汎用の Undo 告知を出す対象）。
+    pub undo_notice: bool,
 }
 
 #[derive(Debug, Error)]
 enum ProcessError {
     #[error("{0}")]
     Skipped(String),
-    #[error("{0}")]
-    Failed(String),
-    #[error("{0}")]
-    Critical(String),
+    #[error("処理に失敗しました")]
+    Failed,
+    /// 途中まで状態が変わった失敗なら true（汎用の Undo 告知の対象）。
+    /// 個別の理由文はログに出さないため、理由文字列は保持しない。
+    #[error("処理に失敗しました")]
+    Critical(bool),
 }
 
 impl ProcessError {
     /// anyhow のエラーをそのまま理由文字列にする変換はここに一本化する。
     /// 以前は同じ map_err クロージャが pipeline.rs 内に16回以上重複していた。
     fn skipped(error: anyhow::Error) -> Self {
-        Self::Skipped(format!("{error:#}"))
+        Self::Skipped(crate::report::translate_error(&error))
     }
 
-    fn critical(error: anyhow::Error) -> Self {
-        Self::Critical(format!("{error:#}"))
+    fn critical(_error: anyhow::Error) -> Self {
+        Self::Critical(false)
     }
 }
 
-/// Skipped / Failed / Critical の集計とログ出力を共通化する。
+/// Skipped / Failed / Critical の集計を共通化する。
+/// ログ出力は理由ごとに要否が決まっているため、ここでは次のものだけを出す:
+/// - Skipped: 出力対象の理由（report::loggable_skip_reason）だけを、ラッパー文を付けず理由そのまま WARN で出す
+/// - Failed: 個別には出さない（件数はサマリ側。単一オブジェクトの失敗は log_summary が「処理に失敗しました」で告知する）
+/// - Critical: 途中まで状態が変わった場合のみ、log_summary が汎用の Undo 告知を出す
+///
 /// 戻り値が true のときは Critical なので呼び出し側はループを中断する。
-fn record_error(summary: &mut Summary, label: &str, error: ProcessError) -> bool {
+fn record_error(summary: &mut Summary, error: ProcessError) -> bool {
     match error {
         ProcessError::Skipped(reason) => {
             summary.skipped += 1;
-            tracing::warn!(
-                "{}",
-                crate::report::translate_format(
-                    &format!("{label}をスキップしました: {{}}"),
-                    &[aviutl2::config::translate(&reason)],
-                )
-            );
+            if crate::report::loggable_skip_reason(&reason) {
+                tracing::warn!("{reason}");
+            }
             false
         }
-        ProcessError::Failed(reason) => {
+        ProcessError::Failed => {
             summary.failed += 1;
-            tracing::error!(
-                "{}",
-                crate::report::translate_format(
-                    &format!("{label}に失敗しました: {{}}"),
-                    &[aviutl2::config::translate(&reason)],
-                )
-            );
             false
         }
-        ProcessError::Critical(reason) => {
+        ProcessError::Critical(undo_notice) => {
             summary.failed += 1;
-            summary.critical = Some(reason);
+            summary.critical = true;
+            summary.undo_notice |= undo_notice;
             true
         }
     }
@@ -87,20 +89,24 @@ fn record_error(summary: &mut Summary, label: &str, error: ProcessError) -> bool
 
 /// execute_merge の「失敗を加算して critical を記録し、サマリを出して終了」を共通化する。
 /// 以前は同じ5行のブロックが execute_merge 内に8回重複していた。
-fn abort_merge(mut summary: Summary, failed: usize, critical: String) -> Summary {
+fn abort_merge(mut summary: Summary, failed: usize, undo_notice: bool) -> Summary {
     summary.failed += failed;
-    summary.critical = Some(critical);
+    summary.critical = true;
+    summary.undo_notice |= undo_notice;
     crate::report::log_summary(&summary);
     summary
 }
 
 pub fn execute<P: EditorPort>(port: &P, objects: &[P::Object], request: &Request) -> Summary {
-    let mut summary = Summary::default();
+    let mut summary = Summary {
+        processed: objects.len(),
+        ..Summary::default()
+    };
     for &object in objects {
         match process_one(port, object, request) {
             Ok(()) => summary.succeeded += 1,
             Err(error) => {
-                if record_error(&mut summary, "フィルタ分離", error) {
+                if record_error(&mut summary, error) {
                     break;
                 }
             }
@@ -130,7 +136,7 @@ fn process_one<P: EditorPort>(
         let video_selection = video_filter_selection(&snapshot, &selection);
         if video_selection.0.is_empty() {
             return Err(ProcessError::Skipped(
-                "画像合成に分離できる映像フィルタがありません".into(),
+                "分離できるフィルタ効果がありません。".into(),
             ));
         }
         return process_one_with_selection(
@@ -167,11 +173,9 @@ fn process_one<P: EditorPort>(
             snapshot,
             effect_handles,
         )?;
-        let (snapshot, effect_handles) = port.inspect_with_effects(object).map_err(|error| {
-            ProcessError::Critical(format!(
-                "映像フィルタを分離しましたが、音声フィルタ分離前の再解析に失敗しました: {error:#}"
-            ))
-        })?;
+        let (snapshot, effect_handles) = port
+            .inspect_with_effects(object)
+            .map_err(|_| ProcessError::Critical(false))?;
         return process_one_with_selection(
             port,
             object,
@@ -180,11 +184,7 @@ fn process_one<P: EditorPort>(
             snapshot,
             effect_handles,
         )
-        .map_err(|error| {
-            ProcessError::Critical(format!(
-                "映像フィルタを分離しましたが、音声フィルタの分離に失敗しました。Undoで今回の操作を戻してください。原因: {error}"
-            ))
-        });
+        .map_err(|_| ProcessError::Critical(true));
     }
 
     process_one_with_selection(port, object, request, selection, snapshot, effect_handles)
@@ -268,9 +268,7 @@ fn process_dual_media_group_controls<P: EditorPort>(
     }
 
     let (audio_layer, video_layer, source_layer) = placement.ok_or_else(|| {
-        ProcessError::Skipped(
-            "グループ制御2つと元オブジェクトを連続して配置できるレイヤーがありません".into(),
-        )
+        ProcessError::Skipped("空きレイヤーがありません。".into())
     })?;
     if source_layer != snapshot.layer {
         move_object_to_layer(port, object, &snapshot, source_layer)?;
@@ -295,28 +293,30 @@ fn process_dual_media_group_controls<P: EditorPort>(
         SeparateOptions::at_layer(audio_layer, 2),
     ) {
         match error {
-            error @ (ProcessError::Skipped(_) | ProcessError::Failed(_)) => {
+            error @ (ProcessError::Skipped(_) | ProcessError::Failed) => {
                 if source_layer != original_snapshot.layer
-                    && let Err(restore_error) = move_object_to_layer(
+                    && move_object_to_layer(
                         port,
                         object,
                         &restore_snapshot,
                         original_snapshot.layer,
                     )
+                    .is_err()
                 {
-                    return Err(ProcessError::Critical(format!(
-                        "音声グループ制御の作成に失敗し、元オブジェクトの位置も復元できません。Undoしてください。処理エラー: {error}; 復元エラー: {restore_error}"
-                    )));
+                    // 元オブジェクトの位置を復元できなかった（途中まで状態が変わった）。
+                    return Err(ProcessError::Critical(true));
                 }
                 return Err(error);
             }
-            ProcessError::Critical(reason) => return Err(ProcessError::Critical(reason)),
+            ProcessError::Critical(notice) => return Err(ProcessError::Critical(notice)),
         }
     }
 
-    let (current_snapshot, current_handles) = port
-        .inspect_with_effects(object)
-        .map_err(|error| ProcessError::Critical(format!("音声分離後に元オブジェクトを再解析できません。Undoしてください: {error:#}")))?;
+    // 音声側の分離は完了している。再解析に失敗した場合はエラーにせず、
+    // 映像側の分離を諦めて正常終了する（一旦無視して続行する方針）。
+    let Ok((current_snapshot, current_handles)) = port.inspect_with_effects(object) else {
+        return Ok(());
+    };
     let video_indices = video_indices_after_audio;
     process_one_with_selection_at(
         port,
@@ -327,9 +327,7 @@ fn process_dual_media_group_controls<P: EditorPort>(
         current_handles,
         SeparateOptions::at_layer(video_layer, 1),
     )
-    .map_err(|error| ProcessError::Critical(format!(
-        "音声グループ制御を作成しましたが、映像グループ制御の作成に失敗しました。Undoで今回の操作を戻してください。原因: {error}"
-    )))
+    .map_err(|_| ProcessError::Critical(true))
 }
 
 fn move_object_to_layer<P: EditorPort>(
@@ -339,9 +337,7 @@ fn move_object_to_layer<P: EditorPort>(
     target_layer: usize,
 ) -> Result<(), ProcessError> {
     port.move_object(object, target_layer, snapshot.start)
-        .map_err(|error| {
-            ProcessError::Failed(format!("元オブジェクトを指定レイヤーへ移動できません: {error:#}"))
-        })
+        .map_err(|_| ProcessError::Failed)
 }
 
 fn partition_media_selection(
@@ -439,7 +435,7 @@ fn process_one_with_selection_at<P: EditorPort>(
                 .effects
                 .get(index)
                 .cloned()
-                .ok_or_else(|| ProcessError::Skipped("エフェクト位置が不正です".into()))
+                .ok_or_else(|| ProcessError::Skipped("".into()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     destination::validate_media_support(request.destination, &selected_entries, &snapshot)
@@ -499,7 +495,7 @@ fn process_one_with_selection_at<P: EditorPort>(
         .end
         .checked_sub(snapshot.start)
         .and_then(|length| length.checked_add(1))
-        .ok_or_else(|| ProcessError::Skipped("オブジェクトのフレーム範囲が不正です".into()))?;
+        .ok_or_else(|| ProcessError::Skipped("".into()))?;
     let selected_effects = selection
         .0
         .iter()
@@ -507,7 +503,7 @@ fn process_one_with_selection_at<P: EditorPort>(
             effect_handles
                 .get(index)
                 .copied()
-                .ok_or_else(|| ProcessError::Skipped("エフェクト位置が不正です".into()))
+                .ok_or_else(|| ProcessError::Skipped("".into()))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -520,12 +516,12 @@ fn process_one_with_selection_at<P: EditorPort>(
             let start_layer = snapshot
                 .layer
                 .checked_add(1)
-                .ok_or_else(|| ProcessError::Skipped("レイヤー番号が上限です".into()))?;
+                .ok_or_else(|| ProcessError::Skipped("".into()))?;
             let target = port
                 .find_free_layer(start_layer, range)
                 .map_err(ProcessError::skipped)?
                 .ok_or_else(|| {
-                    ProcessError::Skipped("分離先として使用できるレイヤーがありません".into())
+                    ProcessError::Skipped("空きレイヤーがありません。".into())
                 })?;
             (target, false)
         }
@@ -541,7 +537,7 @@ fn process_one_with_selection_at<P: EditorPort>(
                 let below = snapshot
                     .layer
                     .checked_add(1)
-                    .ok_or_else(|| ProcessError::Skipped("レイヤー番号が上限です".into()))?;
+                    .ok_or_else(|| ProcessError::Skipped("".into()))?;
                 if port
                     .is_layer_free(below, range, Some(object))
                     .map_err(ProcessError::skipped)?
@@ -549,7 +545,7 @@ fn process_one_with_selection_at<P: EditorPort>(
                     (snapshot.layer, true)
                 } else {
                     return Err(ProcessError::Skipped(
-                        "直上と直下の両方に空きがありません".into(),
+                        "空きレイヤーがありません。".into(),
                     ));
                 }
             }
@@ -558,11 +554,11 @@ fn process_one_with_selection_at<P: EditorPort>(
     };
 
     if move_source_down
-        && let Err(error) = port.move_object(object, snapshot.layer + 1, snapshot.start)
+        && port
+            .move_object(object, snapshot.layer + 1, snapshot.start)
+            .is_err()
     {
-        return Err(ProcessError::Failed(format!(
-            "元オブジェクトを移動できません: {error:#}"
-        )));
+        return Err(ProcessError::Failed);
     }
 
     // 配置を自動決定した場合、作成に失敗したら次の空きレイヤーで再試行する。
@@ -597,40 +593,22 @@ fn process_one_with_selection_at<P: EditorPort>(
             }
         }
     }
-    let created = match first_result
-    {
-        Ok(created) => {
-            if audio_first {
-                tracing::info!(
-                    "{}",
-                    aviutl2::config::translate("グループ制御(音声)で分離先を作成しました")
-                );
-            }
-            created
-        }
-        Err(first_error) => {
+    let created = match first_result {
+        Ok(created) => created,
+        Err(_first_error) => {
             if let Some(fallback_alias) = &fallback_alias {
                 match port.create_from_alias(fallback_alias, target_layer, snapshot.start, length) {
                     Ok(created) => {
                         created_names[0] = fallback_name.into();
-                        if !audio_first {
-                            tracing::info!(
-                                "{}",
-                                aviutl2::config::translate("グループ制御(音声)で分離先を作成しました")
-                            );
-                        }
                         created
                     }
-                    Err(fallback_error) => {
+                    Err(_fallback_error) => {
                         return Err(recover_destination_creation_failure(
                             port,
                             object,
                             snapshot.layer,
                             snapshot.start,
                             move_source_down,
-                            format!(
-                                "通常のグループ制御と音声グループ制御の作成に失敗しました: {first_error:#}; {fallback_error:#}"
-                            ),
                         ));
                     }
                 }
@@ -641,72 +619,43 @@ fn process_one_with_selection_at<P: EditorPort>(
                     snapshot.layer,
                     snapshot.start,
                     move_source_down,
-                    format!("{first_error:#}"),
                 ));
             }
         }
     };
 
-    port.validate_created(created, &created_names).map_err(|error| {
-        ProcessError::Critical(format!(
-            "分離先の作成後に検証できません。元のフィルタは残しています。Undoしてください。原因: {error:#}"
-        ))
-    })?;
-    let created_effects = port.effect_handles(created).map_err(|error| {
-        ProcessError::Critical(format!(
-            "分離先のエフェクトを取得できません。Undoしてください: {error:#}"
-        ))
-    })?;
+    port.validate_created(created, &created_names)
+        .map_err(|_| ProcessError::Critical(false))?;
+    let created_effects = port
+        .effect_handles(created)
+        .map_err(|_| ProcessError::Critical(false))?;
     if created_effects.len() != created_names.len() {
-        return Err(ProcessError::Critical(
-            "分離先のエフェクト数が一致しません。Undoで今回の操作を戻してください".into(),
-        ));
+        return Err(ProcessError::Critical(false));
     }
     for (effect, entry) in created_effects[fixed_count..].iter().zip(&selected_entries) {
-        if let Err(error) = port.set_effect_state(*effect, entry.enabled, entry.locked) {
-            return Err(ProcessError::Critical(format!(
-                "分離先の有効・ロック状態を復元できません。Undoで今回の操作を戻してください。原因: {error:#}"
-            )));
+        if port.set_effect_state(*effect, entry.enabled, entry.locked).is_err() {
+            return Err(ProcessError::Critical(false));
         }
     }
 
     // フィルタ効果オブジェクトでは先頭フィルタを固定部分として残し、
     // 選択された追加フィルタだけを後ろから削除する。
     for effect in selected_effects.into_iter().rev() {
-        if let Err(error) = port.set_effect_state(effect, false, false) {
-            return Err(ProcessError::Critical(format!(
-                "元オブジェクトのフィルタを削除する準備に失敗しました。Undoしてください。原因: {error:#}"
-            )));
+        if port.set_effect_state(effect, false, false).is_err() {
+            return Err(ProcessError::Critical(false));
         }
-        if let Err(error) = port.delete_effect(object, effect) {
-            return Err(ProcessError::Critical(format!(
-                "分離先を作成しましたが、元オブジェクトのフィルタ削除に失敗しました。Undoで今回の操作を戻してください。原因: {error:#}"
-            )));
+        if port.delete_effect(object, effect).is_err() {
+            // 分離先は作成済みで、元オブジェクト側のフィルタが残ったままになる。
+            return Err(ProcessError::Critical(true));
         }
     }
     // 分離先の種類にかかわらず、最後に標準のオブジェクト名へ戻す。
-    port.set_object_name_default(created).map_err(|error| {
-        ProcessError::Critical(format!(
-            "分離先のオブジェクト名を標準に戻せません。Undoしてください: {error:#}"
-        ))
-    })?;
+    port.set_object_name_default(created)
+        .map_err(|_| ProcessError::Critical(false))?;
 
-    port.focus(created).map_err(|error| {
-        ProcessError::Critical(format!(
-            "分離後のフォーカス設定に失敗しました。Undoで今回の操作を戻してください。原因: {error:#}"
-        ))
-    })?;
+    port.focus(created)
+        .map_err(|_| ProcessError::Critical(false))?;
 
-    tracing::info!(
-        "{}",
-        crate::report::translate_format(
-            "{} 個のフィルタをレイヤー {} に分離しました",
-            &[
-                selection.0.len().to_string(),
-                (target_layer + 1).to_string(),
-            ],
-        )
-    );
     Ok(())
 }
 
@@ -716,15 +665,16 @@ fn recover_destination_creation_failure<P: EditorPort>(
     original_layer: usize,
     original_start: usize,
     move_source_down: bool,
-    creation_error: String,
 ) -> ProcessError {
-    if move_source_down && let Err(error) = port.move_object(object, original_layer, original_start)
+    if move_source_down
+        && port
+            .move_object(object, original_layer, original_start)
+            .is_err()
     {
-        return ProcessError::Critical(format!(
-            "出力先作成失敗後に元オブジェクトを戻せません。Undoしてください。作成エラー: {creation_error}; 復元エラー: {error:#}"
-        ));
+        // 下へずらした元オブジェクトを戻せなかった（途中まで状態が変わった）。
+        return ProcessError::Critical(true);
     }
-    ProcessError::Failed(creation_error)
+    ProcessError::Failed
 }
 
 pub fn execute_basic<P: EditorPort>(port: &P, objects: &[P::Object]) -> Summary {
@@ -736,7 +686,10 @@ pub fn execute_basic_selected<P: EditorPort>(
     objects: &[P::Object],
     selected_items: Option<&HashSet<String>>,
 ) -> Summary {
-    let mut summary = Summary::default();
+    let mut summary = Summary {
+        processed: objects.len(),
+        ..Summary::default()
+    };
     for &object in objects {
         match process_basic(port, object, selected_items) {
             Ok((warnings, group_failures, changed)) => {
@@ -747,7 +700,7 @@ pub fn execute_basic_selected<P: EditorPort>(
                 summary.failed += group_failures;
             }
             Err(error) => {
-                if record_error(&mut summary, "基本効果分離", error) {
+                if record_error(&mut summary, error) {
                     break;
                 }
             }
@@ -755,6 +708,20 @@ pub fn execute_basic_selected<P: EditorPort>(
     }
     crate::report::log_summary(&summary);
     summary
+}
+
+/// 基本効果の計画に残った「分離できなかった理由」のうち、
+/// 出力対象のものだけを WARN で出し、表示した件数を返す。
+/// 表示件数はサマリの警告件数（CMN-02）と一致させる。
+fn count_displayed_warnings(plan: &crate::core::basic::BasicPlan) -> usize {
+    let mut count = 0;
+    for warning in &plan.skipped {
+        if crate::report::loggable_skip_reason(warning) {
+            tracing::warn!("{}", aviutl2::config::translate(warning));
+            count += 1;
+        }
+    }
+    count
 }
 
 fn process_basic<P: EditorPort>(
@@ -777,14 +744,14 @@ fn process_basic<P: EditorPort>(
         });
     let Some(output_index) = output_index else {
         return Err(ProcessError::Skipped(
-            "基本効果の分離元となる標準描画またはグループ制御がありません".into(),
+            "分離できる基本効果がありません。".into(),
         ));
     };
     let source_effect_name = snapshot.effects[output_index].name.as_str();
     let output_handle = effects
         .get(output_index)
         .copied()
-        .ok_or_else(|| ProcessError::Skipped("出力項目の位置が不正です".into()))?;
+        .ok_or_else(|| ProcessError::Skipped("".into()))?;
 
     let source_names: &[&str] = &[
         "X",
@@ -810,10 +777,10 @@ fn process_basic<P: EditorPort>(
         }
         let raw = port
             .get_effect_item_value(output_handle, item)
-            .map_err(|error| ProcessError::Skipped(format!("{item}: {error:#}")))?;
+            .map_err(ProcessError::skipped)?;
         let animated = port
             .get_effect_item_animated(output_handle, item)
-            .map_err(|error| ProcessError::Skipped(format!("{item}: {error:#}")))?;
+            .map_err(ProcessError::skipped)?;
         values.insert(
             item.to_string(),
             crate::core::basic::ItemValue {
@@ -833,21 +800,16 @@ fn process_basic<P: EditorPort>(
     let mut supported_groups = Vec::new();
     for group in plan.groups {
         if !port.effect_available(&group.effect_name) {
-            plan.skipped.push(crate::report::translate_format(
-                "{}が未導入のため分離できません",
-                std::slice::from_ref(&group.effect_name),
-            ));
+            // この理由はログに出さないため、文言は持たない。
+            plan.skipped.push(String::new());
             continue;
         }
-        if let Some((item, _)) = group
+        if group
             .values
             .iter()
-            .find(|(item, _)| !port.effect_item_available(&group.effect_name, item))
+            .any(|(item, _)| !port.effect_item_available(&group.effect_name, item))
         {
-            plan.skipped.push(crate::report::translate_format(
-                "{}の設定項目{}がありません",
-                &[group.effect_name.clone(), item.clone()],
-            ));
+            plan.skipped.push(String::new());
             continue;
         }
         supported_groups.push(group);
@@ -858,7 +820,7 @@ fn process_basic<P: EditorPort>(
             plan.skipped
                 .first()
                 .cloned()
-                .unwrap_or_else(|| "分離する基本効果がありません".into()),
+                .unwrap_or_else(|| "分離できる基本効果がありません。".into()),
         ));
     }
 
@@ -872,66 +834,34 @@ fn process_basic<P: EditorPort>(
     for group in &plan.groups {
         let created = match port.create_effect(object, &group.effect_name) {
             Ok(created) => created,
-            Err(error) => {
+            Err(_) => {
+                // グループ単位の失敗はログに出さず、件数だけ数えて他のグループを続ける。
                 group_failures += 1;
-                tracing::error!(
-                    "{}",
-                    crate::report::translate_format(
-                        "基本効果 {} を追加できません: {}",
-                        &[group.effect_name.clone(), format!("{error:#}")],
-                    )
-                );
                 continue;
             }
         };
-        let mut group_error = None;
+        // グループ単位の失敗はログに出さず、追加分を削除して巻き戻し、
+        // 件数だけ数えて他のグループの処理を続ける。
+        let mut group_failed = false;
         for (item, value) in &group.values {
-            if let Err(error) = port.set_effect_item_value(created, item, value) {
-                group_error = Some(crate::report::translate_format(
-                    "{}の値{}を設定できません: {}",
-                    &[
-                        group.effect_name.clone(),
-                        item.clone(),
-                        format!("{error:#}"),
-                    ],
-                ));
+            if port.set_effect_item_value(created, item, value).is_err() {
+                group_failed = true;
                 break;
             }
         }
         // 分離先フィルタのトラックバーはグループ化を解除する（Group=0）。
-        if group_error.is_none()
+        if !group_failed
             && port.effect_item_available(&group.effect_name, "Group")
-            && let Err(error) = port.set_effect_item_value(created, "Group", "0")
+            && port.set_effect_item_value(created, "Group", "0").is_err()
         {
-            group_error = Some(crate::report::translate_format(
-                "{}のグループ設定を変更できません: {}",
-                &[group.effect_name.clone(), format!("{error:#}")],
-            ));
+            group_failed = true;
         }
-        if group_error.is_none()
-            && let Err(error) = port.move_effect(object, created, insert_index)
-        {
-            group_error = Some(crate::report::translate_format(
-                "{}を挿入位置へ移動できません: {}",
-                &[group.effect_name.clone(), format!("{error:#}")],
-            ));
+        if !group_failed && port.move_effect(object, created, insert_index).is_err() {
+            group_failed = true;
         }
-        if let Some(error) = group_error {
+        if group_failed {
             group_failures += 1;
-            let cleanup = port.delete_effect(object, created);
-            let cleanup_message = cleanup.err().map_or_else(String::new, |cleanup| {
-                crate::report::translate_format(
-                    "; 追加したエフェクトを削除できませんでした: {}",
-                    &[format!("{cleanup:#}")],
-                )
-            });
-            tracing::error!(
-                "{}",
-                crate::report::translate_format(
-                    "{}{}",
-                    &[aviutl2::config::translate(&error), cleanup_message],
-                )
-            );
+            let _ = port.delete_effect(object, created);
             continue;
         }
         insert_index += 1;
@@ -939,56 +869,41 @@ fn process_basic<P: EditorPort>(
     }
 
     if successful_groups.is_empty() {
-        return Ok((plan.skipped.len(), group_failures, false));
+        return Ok((count_displayed_warnings(&plan), group_failures, false));
     }
 
     let original_effect = &snapshot.effects[output_index];
-    if let Err(error) = port.set_effect_state(output_handle, original_effect.enabled, false) {
-        return Err(ProcessError::Critical(format!(
-            "元の出力項目を編集できません。追加したフィルタは残しています。Undoしてください。原因: {error:#}"
-        )));
+    if port
+        .set_effect_state(output_handle, original_effect.enabled, false)
+        .is_err()
+    {
+        return Err(ProcessError::Critical(false));
     }
     for group in &successful_groups {
         for (item, reset) in &group.resets {
-            if let Err(error) = port.set_effect_item_value(output_handle, item, reset) {
-                let state_restore = port
-                    .set_effect_state(
-                        output_handle,
-                        original_effect.enabled,
-                        original_effect.locked,
-                    )
-                    .err();
-                return Err(ProcessError::Critical(format!(
-                    "基本効果の初期化途中で失敗しました。Undoしてください。原因: {error:#}{}",
-                    state_restore.map_or_else(String::new, |error| format!(
-                        "; エフェクト状態復元: {error:#}"
-                    ))
-                )));
+            if port.set_effect_item_value(output_handle, item, reset).is_err() {
+                let _ = port.set_effect_state(
+                    output_handle,
+                    original_effect.enabled,
+                    original_effect.locked,
+                );
+                return Err(ProcessError::Critical(false));
             }
         }
     }
-    if let Err(error) = port.set_effect_state(
-        output_handle,
-        original_effect.enabled,
-        original_effect.locked,
-    ) {
-        return Err(ProcessError::Critical(format!(
-            "元の出力項目のロック状態を復元できません。Undoしてください。原因: {error:#}"
-        )));
+    if port
+        .set_effect_state(
+            output_handle,
+            original_effect.enabled,
+            original_effect.locked,
+        )
+        .is_err()
+    {
+        return Err(ProcessError::Critical(false));
     }
     port.focus(object)
         .map_err(ProcessError::critical)?;
-    for warning in &plan.skipped {
-        tracing::warn!("{}", aviutl2::config::translate(warning));
-    }
-    tracing::info!(
-        "{}",
-        crate::report::translate_format(
-            "{} 種類の基本効果を分離しました",
-            &[successful_groups.len().to_string()],
-        )
-    );
-    Ok((plan.skipped.len(), group_failures, true))
+    Ok((count_displayed_warnings(&plan), group_failures, true))
 }
 
 
@@ -999,43 +914,43 @@ struct MergeSource<O, E> {
     handles: Vec<E>,
 }
 
+/// ログ表示用のオブジェクト名。カスタム名があればそれを使い、
+/// 標準名（カスタム名なし）の場合は先頭エフェクト名で代用する。
+/// いずれも言語ファイルの [Effect] セクションで翻訳する。
+fn object_display_name<P: EditorPort>(port: &P, object: P::Object, snapshot: &ObjectSnapshot) -> String {
+    let name = port
+        .object_name(object)
+        .ok()
+        .flatten()
+        .or_else(|| snapshot.effects.first().map(|effect| effect.name.clone()))
+        .unwrap_or_default();
+    crate::report::translate_effect_name(&name)
+}
+
 pub fn execute_merge<P: EditorPort>(
     port: &P,
     selected_objects: &[P::Object],
     request: &Request,
 ) -> Summary {
-    let mut summary = Summary::default();
+    let mut summary = Summary {
+        processed: selected_objects.len(),
+        ..Summary::default()
+    };
     let all_objects = match port.all_objects() {
         Ok(objects) => objects,
-        Err(error) => {
-            return abort_merge(
-                summary,
-                1,
-                format!("オブジェクト一覧を取得できません: {error:#}"),
-            );
+        Err(_) => {
+            return abort_merge(summary, 1, false);
         }
     };
     let mut inspected = Vec::new();
     for object in all_objects {
         match port.inspect_with_effects(object) {
             Ok((snapshot, handles)) => inspected.push((object, snapshot, handles)),
-            Err(error) if selected_objects.contains(&object) => {
+            // 解析できないオブジェクトはログに出さず、選択対象ならスキップとして数えるだけにする。
+            Err(_) if selected_objects.contains(&object) => {
                 summary.skipped += 1;
-                tracing::warn!(
-                    "{}",
-                    crate::report::translate_format(
-                        "結合元を解析できません: {}",
-                        &[format!("{error:#}")],
-                    )
-                );
             }
-            Err(error) => tracing::debug!(
-                "{}",
-                crate::report::translate_format(
-                    "結合先候補を解析できません: {}",
-                    &[format!("{error:#}")],
-                )
-            ),
+            Err(_) => {}
         }
     }
 
@@ -1065,13 +980,11 @@ pub fn execute_merge<P: EditorPort>(
             Ok(selection) => selection,
             Err(error) => {
                 summary.skipped += 1;
-                tracing::warn!(
-                    "{}",
-                    crate::report::translate_format(
-                        "結合対象を選択できません: {}",
-                        &[format!("{error:#}")],
-                    )
-                );
+                // ラッパー文は付けず、出力対象の理由だけをそのまま出す。
+                let reason = crate::report::translate_error(&error);
+                if crate::report::loggable_skip_reason(&reason) {
+                    tracing::warn!("{reason}");
+                }
                 continue;
             }
         };
@@ -1085,10 +998,6 @@ pub fn execute_merge<P: EditorPort>(
             .collect::<Option<Vec<_>>>()
         else {
             summary.skipped += 1;
-            tracing::warn!(
-                "{}",
-                aviutl2::config::translate("結合対象のエフェクト位置が不正です")
-            );
             continue;
         };
         // 結合先は「直上のオブジェクト」が原則。直上がメディア非対応の場合は
@@ -1105,18 +1014,30 @@ pub fn execute_merge<P: EditorPort>(
             summary.skipped += 1;
             tracing::warn!(
                 "{}",
-                aviutl2::config::translate("結合先のオブジェクトがありません")
+                aviutl2::config::translate("結合できるオブジェクトがありません。")
             );
             continue;
         };
-        if !selected_entries
-            .iter()
-            .all(|effect| crate::core::merge::supports_target_media(&inspected[target_index].1, effect))
-        {
-            summary.failed += 1;
-            tracing::error!(
+        if let Some(effect) = selected_entries.iter().find(|effect| {
+            !crate::core::merge::supports_target_media(&inspected[target_index].1, effect)
+        }) {
+            // 結合先のメディア対応は処理を行う前の判定なので、失敗ではなくスキップとして数える。
+            // 文言は分離側と同型（{出力先}に{種別}フィルタは結合できません）で、
+            // 種別はエフェクトフラグから決める。
+            summary.skipped += 1;
+            tracing::warn!(
                 "{}",
-                aviutl2::config::translate("直上のオブジェクトが結合対象のフィルタに対応していません")
+                crate::report::translate_format(
+                    "{}に{}フィルタは結合できません。",
+                    &[
+                        object_display_name(
+                            port,
+                            inspected[target_index].0,
+                            &inspected[target_index].1,
+                        ),
+                        crate::core::destination::media_category_label(&effect.flags),
+                    ],
+                )
             );
             continue;
         }
@@ -1128,10 +1049,6 @@ pub fn execute_merge<P: EditorPort>(
             .collect::<Option<Vec<_>>>();
         let Some(selected_handles) = selected_handles else {
             summary.skipped += 1;
-            tracing::warn!(
-                "{}",
-                aviutl2::config::translate("結合対象のエフェクトハンドルが不正です")
-            );
             continue;
         };
         // 警告は中間点の情報が失われる場合（結合元の区間数 > 結合先の区間数）のみ。
@@ -1139,16 +1056,8 @@ pub fn execute_merge<P: EditorPort>(
             summary.warnings += 1;
             tracing::warn!(
                 "{}",
-                crate::report::translate_format(
-                    "中間点の区間数が異なる結合: 結合元({}レイヤー、{}フレーム) {} 区間、結合先({}レイヤー、{}フレーム) {} 区間",
-                    &[
-                        (snapshot.layer + 1).to_string(),
-                        snapshot.start.to_string(),
-                        snapshot.section_count.to_string(),
-                        (target_snapshot.layer + 1).to_string(),
-                        target_snapshot.start.to_string(),
-                        target_snapshot.section_count.to_string(),
-                    ],
+                aviutl2::config::translate(
+                    "中間点の区間数が減ったため、いくつかの値が失われた可能性があります。"
                 )
             );
         }
@@ -1182,15 +1091,8 @@ pub fn execute_merge<P: EditorPort>(
         let (alias_text, expected_names) =
             match crate::core::merge::append_selected(target_snapshot, &source_refs) {
                 Ok(plan) => plan,
-                Err(error) => {
+                Err(_) => {
                     summary.skipped += source_indices.len();
-                    tracing::warn!(
-                        "{}",
-                        crate::report::translate_format(
-                            "結合計画を作成できません: {}",
-                            &[format!("{error:#}")],
-                        )
-                    );
                     continue;
                 }
             };
@@ -1202,14 +1104,12 @@ pub fn execute_merge<P: EditorPort>(
         for &source_index in source_indices {
             let source = &sources[source_index];
             for &index in &source.indices {
-                let effect = source
-                    .snapshot
-                    .effects
-                    .get(index)
-                    .ok_or_else(|| anyhow::anyhow!("結合対象のエフェクト位置が不正です"));
+                let effect = source.snapshot.effects.get(index);
                 match effect {
-                    Ok(effect) => states.push((effect.enabled, effect.locked)),
-                    Err(error) => return abort_merge(summary, 1, format!("{error:#}")),
+                    Some(effect) => states.push((effect.enabled, effect.locked)),
+                    None => {
+                        return abort_merge(summary, 1, false);
+                    }
                 }
             }
         }
@@ -1222,11 +1122,7 @@ pub fn execute_merge<P: EditorPort>(
             .checked_sub(target_snapshot.start)
             .and_then(|length| length.checked_add(1));
         let Some(length) = length else {
-            return abort_merge(
-                summary,
-                source_indices.len(),
-                "結合先のフレーム範囲が不正です".into(),
-            );
+            return abort_merge(summary, source_indices.len(), false);
         };
         let start_layer = inspected
             .iter()
@@ -1239,18 +1135,10 @@ pub fn execute_merge<P: EditorPort>(
             Ok(Some(layer)) => layer,
             Ok(None) => {
                 summary.skipped += source_indices.len();
-                tracing::warn!(
-                    "{}",
-                    aviutl2::config::translate("結合先の仮配置レイヤーがありません")
-                );
                 continue;
             }
-            Err(error) => {
-                return abort_merge(
-                    summary,
-                    source_indices.len(),
-                    format!("仮配置先を判定できません: {error:#}"),
-                );
+            Err(_) => {
+                return abort_merge(summary, source_indices.len(), false);
             }
         };
         let temp_object = match port.create_from_alias(
@@ -1260,47 +1148,25 @@ pub fn execute_merge<P: EditorPort>(
             length,
         ) {
             Ok(object) => object,
-            Err(error) => {
-                return abort_merge(
-                    summary,
-                    source_indices.len(),
-                    format!(
-                        "結合後オブジェクトの仮作成に失敗しました。既存の仮オブジェクトが残る場合はUndoしてください: {error:#}"
-                    ),
-                );
+            Err(_) => {
+                return abort_merge(summary, source_indices.len(), true);
             }
         };
-        if let Err(error) = port.validate_created(temp_object, &expected_names) {
-            return abort_merge(
-                summary,
-                source_indices.len(),
-                format!("結合後オブジェクトを検証できません。Undoしてください: {error:#}"),
-            );
+        if port.validate_created(temp_object, &expected_names).is_err() {
+            return abort_merge(summary, source_indices.len(), true);
         }
         let new_effects = match port.effect_handles(temp_object) {
             Ok(effects) if effects.len() == states.len() => effects,
             Ok(_) => {
-                return abort_merge(
-                    summary,
-                    source_indices.len(),
-                    "結合後のエフェクト数が一致しません。Undoしてください".into(),
-                );
+                return abort_merge(summary, source_indices.len(), true);
             }
-            Err(error) => {
-                return abort_merge(
-                    summary,
-                    source_indices.len(),
-                    format!("結合後のエフェクトを取得できません: {error:#}"),
-                );
+            Err(_) => {
+                return abort_merge(summary, source_indices.len(), true);
             }
         };
         for (effect, (enabled, locked)) in new_effects.iter().zip(states) {
-            if let Err(error) = port.set_effect_state(*effect, enabled, locked) {
-                return abort_merge(
-                    summary,
-                    source_indices.len(),
-                    format!("結合後のエフェクト状態を復元できません。Undoしてください: {error:#}"),
-                );
+            if port.set_effect_state(*effect, enabled, locked).is_err() {
+                return abort_merge(summary, source_indices.len(), true);
             }
         }
         temp_layer_floor = temp_layer.saturating_add(1);
@@ -1314,13 +1180,16 @@ pub fn execute_merge<P: EditorPort>(
 
     let mut applied_source_indices = Vec::new();
     for (target_object, target_snapshot, temp_object, source_indices) in &prepared {
-        if let Err(error) = port.delete_object(*target_object).and_then(|()| {
-            port.move_object(*temp_object, target_snapshot.layer, target_snapshot.start)
-        }) {
+        if port
+            .delete_object(*target_object)
+            .and_then(|()| {
+                port.move_object(*temp_object, target_snapshot.layer, target_snapshot.start)
+            })
+            .is_err()
+        {
             summary.failed += source_indices.len();
-            summary.critical = Some(format!(
-                "結合先の置き換えに失敗しました。仮オブジェクトが残っています。Undoしてください: {error:#}"
-            ));
+            summary.critical = true;
+            summary.undo_notice = true;
             break;
         }
         applied_source_indices.extend(
@@ -1331,7 +1200,7 @@ pub fn execute_merge<P: EditorPort>(
     }
 
     let mut focus_target = None;
-    if summary.critical.is_none() {
+    if !summary.critical {
         for (source_index, target_object) in applied_source_indices {
             let source = &sources[source_index];
             let delete_object =
@@ -1355,12 +1224,10 @@ pub fn execute_merge<P: EditorPort>(
                 }
                 Err(error) => Err(error),
             };
-            let apply_error = apply.err();
-            if let Some(error) = apply_error {
+            if apply.is_err() {
                 summary.failed += 1;
-                summary.critical = Some(format!(
-                    "結合先を更新しましたが、結合元の処理に失敗しました。Undoしてください: {error:#}"
-                ));
+                summary.critical = true;
+                summary.undo_notice = true;
                 break;
             }
             if source_will_be_deleted {
@@ -1369,12 +1236,12 @@ pub fn execute_merge<P: EditorPort>(
             summary.succeeded += 1;
         }
     }
-    if summary.critical.is_none()
+    if !summary.critical
         && let Some(target) = focus_target
-        && let Err(error) = port.focus(target)
+        && port.focus(target).is_err()
     {
         summary.failed += 1;
-        summary.critical = Some(format!("結合元削除後の結合先選択に失敗しました: {error:#}"));
+        summary.critical = true;
     }
     crate::report::log_summary(&summary);
     summary
