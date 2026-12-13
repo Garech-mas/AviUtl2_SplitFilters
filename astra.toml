@@ -20,12 +20,20 @@ New-Item -ItemType Directory -Force -Path "${{ BUILD_DIR }}/${{ BUILD_TYPE }}" |
 Copy-Item -LiteralPath "target/release/aviutl2_splitfilters.dll" -Destination "${{ BUILD_DIR }}/${{ BUILD_TYPE }}/SplitFilters.aux2" -Force
 """
 
-# README.md を README.txt という名前でコピー
-[tasks.copy_readme]
+# package.txt を削除し、README.txt を直下に追加する
+[tasks.fix_package]
 shell = "pwsh"
 run = """
-New-Item -ItemType Directory -Force -Path "${{ BUILD_DIR }}/${{ BUILD_TYPE }}" | Out-Null
-Copy-Item -LiteralPath "README.md" -Destination "${{ BUILD_DIR }}/${{ BUILD_TYPE }}/README.txt" -Force
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipPath = "${{ RELEASE_DIR }}/SplitFilters-v${{ PROJECT_VERSION }}.au2pkg.zip"
+$zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Update')
+try {
+    $entry = $zip.GetEntry('package.txt')
+    if ($entry) { $entry.Delete() }
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, 'README.md', 'README.txt') | Out-Null
+} finally {
+    $zip.Dispose()
+}
 """
 
 # Astraのビルド構成
@@ -39,32 +47,24 @@ name = "English.SplitFilters"
 suffix = ".aul2"
 targets = { path = "i18n/English.SplitFilters.aul2" }
 
-# README.txt の生成
-[builds.readme]
-depends = ["copy_readme"]
-artifacts = ["${{ BUILD_DIR }}/${{ BUILD_TYPE }}/README.txt"]
-
-# 配布設定（すべてZIP直下）
 [releases.main]
-depends = ["build:plugin", "build:language", "build:readme"]
+depends = ["build:plugin", "build:language"]
+finally = ["task:fix_package"]
 
 [releases.main.package]
-filename = "SplitFilters.zip"
+filename = "SplitFilters-v${{ PROJECT_VERSION }}.au2pkg.zip"
+name = "フィルタ分離"
+information = "フィルタ分離 v${{ PROJECT_VERSION }} by Garech"
 
 # SplitFilters.aux2
 [[releases.main.package.contents]]
-dir = "./"
+dir = "./Plugin/"
 sources = "build:plugin"
 
 # English.SplitFilters.aul2
 [[releases.main.package.contents]]
-dir = "./"
+dir = "./Language/"
 sources = "build:language"
-
-# README.txt
-[[releases.main.package.contents]]
-dir = "./"
-sources = "build:readme"
 
 # astra run 用の配置設定
 [releases.dev]

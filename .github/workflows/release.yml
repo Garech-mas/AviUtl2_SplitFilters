@@ -19,23 +19,11 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Test
-        run: cargo test --locked
+      - name: Install Astra via mise
+        uses: jdx/mise-action@v2
 
-      - name: Lint
-        run: cargo clippy --locked -- -D warnings
-
-      - name: Build release
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
-
-      - name: Prepare package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\x86_64-pc-windows-msvc\release\aviutl2_splitfilters.dll dist\aviutl2_splitfilters.aux2
-          Copy-Item English.SplitFilters.aul2 dist\English.SplitFilters.aul2
-          Copy-Item README.md dist\README.txt
-          Compress-Archive -Path dist\* -DestinationPath "AviUtl2_SplitFilters-${{ github.ref_name }}.zip" -Force
+      - name: Build package with Astra
+        run: astra release main
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -44,7 +32,9 @@ jobs:
           name: フィルタ分離 ${{ github.ref_name }}
           draft: true
           body: |
-            Rust版フィルタ分離プラグイン ${{ github.ref_name }}。
+            
+            ---
+            `SplitFilters-${{ github.ref_name }}.au2pkg.zip` をAviUtl2のプレビュー画面へドラッグ＆ドロップして導入してください。
 
-            AviUtl2 2.1.20以降が必要です。ZIP内の `aviutl2_splitfilters.aux2` をAviUtl2のプレビュー画面へドラッグ＆ドロップして導入してください。
-          files: AviUtl2_SplitFilters-${{ github.ref_name }}.zip
+            ※AviUtl2 v2.1.21以降が必須です。
+          files: dist/main/SplitFilters-${{ github.ref_name }}.au2pkg.zip

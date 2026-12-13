@@ -1,12 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::OnceLock,
+};
 
-
-use aviutl2::generic::{EffectFlag, EffectItemType, EffectType, HostAppHandle, ObjectHandle};
+use aviutl2::generic::{EffectItemType, EffectType, HostAppHandle, ObjectHandle};
 
 use crate::{
     EDIT_HANDLE,
-    adapter::aviutl2::AviUtl2Port,
-    core::{destination::Destination, model::Anchor, scope::Scope},
+    editor::Editor,
+    core::{
+        basic::BASIC_TRACKBAR_ITEMS, destination::Destination, model::Anchor, scope::Scope,
+    },
     pipeline::{self, Request},
 };
 
@@ -28,6 +32,7 @@ const MAIN_MENUS: [(&str, Destination, Scope); 3] = [
     ),
 ];
 
+/// メニューを登録する
 pub fn register_menus(registry: &mut HostAppHandle) {
     for (name, destination, scope) in MAIN_MENUS {
         let request = Request {
@@ -48,11 +53,17 @@ pub fn register_menus(registry: &mut HostAppHandle) {
         ("フィルタ分離\\基本効果分離", MenuAction::Basic),
         (
             "フィルタ分離\\上のオブジェクトへフィルタ結合",
-            MenuAction::Merge(Scope::All),
+            MenuAction::Merge {
+                scope: Scope::All,
+                anchor: None,
+            },
         ),
         (
             "フィルタ分離\\上のオブジェクトへ先頭フィルタを結合",
-            MenuAction::Merge(Scope::First),
+            MenuAction::Merge {
+                scope: Scope::First,
+                anchor: None,
+            },
         ),
     ] {
         let object_action = action.clone();
@@ -104,12 +115,12 @@ pub fn register_menus(registry: &mut HostAppHandle) {
             move |object, effect, index, _item| {
                 log_execution(execute_action(
                     Some(object),
-                    MenuAction::MergeWithAnchor {
+                    MenuAction::Merge {
                         scope: scope.clone(),
-                        anchor: Anchor {
+                        anchor: Some(Anchor {
                             effect_name: effect.to_string(),
                             same_name_index: index,
-                        },
+                        }),
                     },
                 ));
             },
@@ -138,6 +149,7 @@ pub fn register_menus(registry: &mut HostAppHandle) {
     );
 }
 
+/// メニュー項目の各階層を翻訳して結合する
 fn menu_path(path: &str) -> String {
     path.split('\\')
         .map(aviutl2::config::translate)
@@ -154,57 +166,41 @@ enum MenuAction {
         same_name_index: usize,
         item: String,
     },
-    Merge(Scope),
-    MergeWithAnchor {
+    Merge {
         scope: Scope,
-        anchor: Anchor,
+        anchor: Option<Anchor>,
     },
 }
 
 struct EffectCatalog {
-    effects: Vec<(String, EffectType, EffectFlag)>,
-    effect_items: HashMap<String, HashSet<String>>,
+    effects: HashMap<String, EffectType>,
+    effect_items: HashMap<String, HashMap<String, EffectItemType>>,
 }
 
-const BASIC_TRACKBAR_ITEMS: &[&str] = &[
-    "X",
-    "Y",
-    "Z",
-    "中心X",
-    "中心Y",
-    "中心Z",
-    "X軸回転",
-    "Y軸回転",
-    "Z軸回転",
-    "拡大率",
-    "縦横比",
-    "透明度",
-];
+static EFFECT_CATALOG: OnceLock<EffectCatalog> = OnceLock::new();
 
+/// メニュー処理の失敗をログへ記録する
 fn log_execution(result: anyhow::Result<()>) {
-    if result.is_err() {
-        // ここに来るのはパイプライン実行前後の想定外エラーのみ。
-        // 詳細な原因は利用者向けには出さず、失敗したことだけを伝える。
-        // パイプライン内の失敗・Critical はサマリ側で既にログ済みのため、
-        // execute_action はそれらを Err として返さない（重複した ERROR を出さない）。
-        tracing::error!("{}", aviutl2::config::translate("処理に失敗しました。"));
+    if let Err(error) = result {
+        tracing::debug!("メニュー処理に失敗: {error:#}");
+        // 想定外エラーの詳細は出さず、失敗したことだけを伝える
+        tracing::error!(
+            "{}",
+            aviutl2::config::translate(crate::report::FAILURE_MESSAGE)
+        );
     }
 }
 
+/// 指定リクエストで分離処理を実行する
 fn execute_request(single_object: Option<ObjectHandle>, request: Request) -> anyhow::Result<()> {
     execute_action(single_object, MenuAction::Separate(request))
 }
 
+/// 指定アクションを対象オブジェクトに対して実行する
 fn execute_action(single_object: Option<ObjectHandle>, action: MenuAction) -> anyhow::Result<()> {
-    let needs_basic_catalog = matches!(&action, MenuAction::Basic | MenuAction::BasicItem { .. });
-    let EffectCatalog {
-        effects,
-        effect_items,
-    } = effect_catalog(needs_basic_catalog)?;
+    let catalog = effect_catalog()?;
     let trackbar_effect_type = match &action {
-        MenuAction::BasicItem { effect_name, .. } => effects
-            .iter()
-            .find_map(|(name, effect_type, _)| (name == effect_name).then_some(*effect_type)),
+        MenuAction::BasicItem { effect_name, .. } => catalog.effects.get(effect_name).copied(),
         _ => None,
     };
     EDIT_HANDLE.call_edit_section(|edit| {
@@ -219,7 +215,7 @@ fn execute_action(single_object: Option<ObjectHandle>, action: MenuAction) -> an
             }
         };
         if objects.is_empty() {
-            // 対象がないのは異常ではないので、エラーではなく情報ログで正常終了する。
+            // 対象がない場合は情報ログを出して正常終了する
             tracing::info!(
                 "{}",
                 aviutl2::config::translate("対象のオブジェクトがありません。")
@@ -227,51 +223,40 @@ fn execute_action(single_object: Option<ObjectHandle>, action: MenuAction) -> an
             return Ok(());
         }
 
-        let port = AviUtl2Port::new(
-            edit,
-            effects.iter().map(|(name, _, _)| name.clone()),
-            effect_items,
-        );
-        pipeline::order_objects(&port, &mut objects)?;
+        let editor = Editor::new(edit, &catalog.effects, &catalog.effect_items);
+        pipeline::order_objects(&editor, &mut objects)?;
         let summary = match action {
-            MenuAction::Separate(request) => pipeline::execute(&port, &objects, &request),
-            MenuAction::Basic => pipeline::execute_basic(&port, &objects),
+            MenuAction::Separate(request) => pipeline::execute(&editor, &objects, &request),
+            MenuAction::Basic => pipeline::execute_basic(&editor, &objects),
             MenuAction::BasicItem {
                 effect_name,
                 same_name_index,
                 item,
             } => {
                 let [object] = objects.as_slice() else {
-                    anyhow::bail!("");
+                    anyhow::bail!("トラックバーの選択には1つのオブジェクトが必要です");
                 };
-                let effect_type = trackbar_effect_type.ok_or_else(|| {
-                    anyhow::anyhow!("")
-                })?;
-                let selected_items = resolve_trackbar_items(
+                let effect_type = trackbar_effect_type
+                    .ok_or_else(|| anyhow::anyhow!("エフェクト種別を取得できません"))?;
+                let resolved_items = resolve_trackbar_items(
                     edit,
+                    &catalog.effect_items,
                     *object,
                     effect_type,
                     &effect_name,
                     same_name_index,
                     &item,
                 )?;
-                pipeline::execute_basic_selected(&port, &objects, Some(&selected_items))
+                // 想定外のトラックバーは空の選択としてスキップ経路に委ねる
+                let selected_items = resolved_items.unwrap_or_default();
+                pipeline::execute_basic_selected(&editor, &objects, Some(&selected_items))
             }
-            MenuAction::Merge(scope) => pipeline::execute_merge(
-                &port,
+            MenuAction::Merge { scope, anchor } => pipeline::execute_merge(
+                &editor,
                 &objects,
                 &Request {
                     scope,
-                    anchor: None,
-                    destination: Destination::FilterEffect,
-                },
-            ),
-            MenuAction::MergeWithAnchor { scope, anchor } => pipeline::execute_merge(
-                &port,
-                &objects,
-                &Request {
-                    scope,
-                    anchor: Some(anchor),
+                    anchor,
                     destination: Destination::FilterEffect,
                 },
             ),
@@ -279,105 +264,89 @@ fn execute_action(single_object: Option<ObjectHandle>, action: MenuAction) -> an
         if summary.skipped > 0 || summary.failed > 0 {
             crate::report::warning_beep();
         }
-        // 失敗件数と Critical の理由は log_summary が既にログ出力している
-        // （Critical は ERROR 1回、件数はサマリの INFO）。
-        // ここで bail すると log_execution が同じ内容をもう一度 ERROR で出すため、
-        // サマリ済みの結果は正常終了として返す。
+        // サマリは log_summary が出力済みのため正常終了として返す
         Ok(())
     })?
 }
 
+/// 選択トラックバーから分離対象の基本効果項目を解決する
 fn resolve_trackbar_items(
     edit: &aviutl2::generic::EditSection,
+    effect_items: &HashMap<String, HashMap<String, EffectItemType>>,
     object: ObjectHandle,
     effect_type: EffectType,
     effect_name: &str,
     same_name_index: usize,
     item: &str,
-) -> anyhow::Result<HashSet<String>> {
-    anyhow::ensure!(
-        matches!(effect_type, EffectType::Output | EffectType::Control),
-        ""
-    );
-    let item_definitions = EDIT_HANDLE
-        .get_effect_items(effect_name)
-        ?;
-    let definition = item_definitions
-        .iter()
-        .find(|definition| definition.name == item)
-        .ok_or_else(|| anyhow::anyhow!(""))?;
-    anyhow::ensure!(
-        matches!(
-            definition.item_type,
-            EffectItemType::Number | EffectItemType::NumberGroup
-        ),
-        ""
-    );
-
-    let alias_group = EDIT_HANDLE
-        .get_effect_item_group_names(effect_name, item)
-        ?;
-    let track_info = edit
-        .get_object_track_info(object, effect_name, same_name_index, item)
-        ?;
-    let selected_items = if let Some(alias_names) = alias_group {
-        anyhow::ensure!(!alias_names.is_empty(), "");
-        let Some(group_name) = track_info.group_name.as_deref() else {
-            return Ok(HashSet::from([item.to_string()]));
-        };
-        let names = edit
-            .get_object_track_group_names(object, effect_name, same_name_index, group_name)
-            ?;
-        let alias_set = alias_names.iter().collect::<HashSet<_>>();
-        let object_set = names.iter().collect::<HashSet<_>>();
-        anyhow::ensure!(
-            !names.is_empty()
-                && names.len() == track_info.group_num
-                && track_info.group_index < names.len()
-                && names.iter().any(|name| name == item),
-            ""
-        );
-        anyhow::ensure!(
-            alias_set.len() == alias_names.len()
-                && object_set.len() == names.len()
-                && alias_set == object_set,
-            ""
-        );
-        names.into_iter().collect::<HashSet<_>>()
-    } else {
-        anyhow::ensure!(
-            track_info.group_num == 1 && track_info.group_name.is_none(),
-            ""
-        );
-        HashSet::from([item.to_string()])
+) -> anyhow::Result<Option<HashSet<String>>> {
+    if !matches!(effect_type, EffectType::Output | EffectType::Control) {
+        return Ok(None);
+    }
+    let Some(definition) = effect_items
+        .get(effect_name)
+        .and_then(|items| items.get(item))
+    else {
+        return Ok(None);
     };
+    if !matches!(
+        definition,
+        EffectItemType::Number | EffectItemType::NumberGroup
+    ) {
+        return Ok(None);
+    }
 
-    anyhow::ensure!(
-        selected_items
-            .iter()
-            .all(|selected_item| BASIC_TRACKBAR_ITEMS.contains(&selected_item.as_str())),
-        ""
-    );
-    Ok(selected_items)
+    let track_info = edit.get_object_track_info(object, effect_name, same_name_index, item)?;
+    let selected_items: HashSet<String> =
+        if let Some(group_name) = track_info.group_name.as_deref() {
+            edit.get_object_track_group_names(object, effect_name, same_name_index, group_name)?
+                .into_iter()
+                .collect()
+        } else {
+            HashSet::from([item.to_string()])
+        };
+
+    if !selected_items
+        .iter()
+        .all(|selected_item| BASIC_TRACKBAR_ITEMS.contains(&selected_item.as_str()))
+    {
+        return Ok(None);
+    }
+    Ok(Some(selected_items))
 }
 
-fn effect_catalog(include_basic_items: bool) -> anyhow::Result<EffectCatalog> {
+/// エフェクト一覧キャッシュを初期化する
+pub fn initialize_effect_catalog() {
+    // 取得に成功した場合だけキャッシュし、失敗時は再取得できるようにする
+    if EFFECT_CATALOG.get().is_none()
+        && let Err(error) = effect_catalog()
+    {
+        tracing::debug!("エフェクト一覧を取得できません: {error:#}");
+    }
+}
+
+/// エフェクト一覧を取得し、未設定なら読み込む
+fn effect_catalog() -> anyhow::Result<&'static EffectCatalog> {
+    if let Some(catalog) = EFFECT_CATALOG.get() {
+        return Ok(catalog);
+    }
+    // 未初期化の場合はその場で取得する
+    let catalog = load_effect_catalog()?;
+    let _ = EFFECT_CATALOG.set(catalog);
+    EFFECT_CATALOG
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("エフェクト一覧を初期化できませんでした"))
+}
+
+/// エフェクトと必要な項目をホストから読み込む
+fn load_effect_catalog() -> anyhow::Result<EffectCatalog> {
     let effects = EDIT_HANDLE
         .get_effects()
         .into_iter()
-        .map(|effect| (effect.name, effect.effect_type, effect.flag))
-        .collect::<Vec<_>>();
-
-    // エフェクト種別の判定には常に一覧が必要。設定項目の取得だけを必要時に限定する。
-    if !include_basic_items {
-        return Ok(EffectCatalog {
-            effects,
-            effect_items: HashMap::new(),
-        });
-    }
+        .map(|effect| (effect.name, effect.effect_type))
+        .collect::<HashMap<_, _>>();
 
     let mut effect_items = HashMap::new();
-    for (name, effect_type, _) in &effects {
+    for (name, effect_type) in &effects {
         let is_basic_source = matches!(effect_type, EffectType::Output | EffectType::Control);
         let is_basic_target = matches!(
             name.as_str(),
@@ -387,11 +356,10 @@ fn effect_catalog(include_basic_items: bool) -> anyhow::Result<EffectCatalog> {
             continue;
         }
         let items = EDIT_HANDLE
-            .get_effect_items(name)
-            ?
+            .get_effect_items(name)?
             .into_iter()
-            .map(|item| item.name)
-            .collect();
+            .map(|item| (item.name, item.item_type))
+            .collect::<HashMap<_, _>>();
         effect_items.insert(name.to_string(), items);
     }
     Ok(EffectCatalog {

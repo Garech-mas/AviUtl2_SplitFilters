@@ -25,9 +25,9 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
 name = "aviutl2"
-version = "0.56.0"
+version = "0.57.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddbd9511f209f0f1653b1e4bc2f183526a6abb7eabe3db1c62cfb4905dddd9d"
+checksum = "ea8d42d2be30985c313b8d60f5b0c42023e292f25dc988b47dc1f646a2d49218"
 dependencies = [
  "anyhow",
  "aviutl2-alias",
@@ -53,9 +53,9 @@ dependencies = [
 
 [[package]]
 name = "aviutl2-alias"
-version = "0.56.0"
+version = "0.57.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a9909adb3bec1b95270dc138e699b43b412d6381d3eb25612c262e35a97f535"
+checksum = "c811e4df99eb889d15b07596833e5d0082bfe02c5f3c8cd4b653834a8e58a6c7"
 dependencies = [
  "duplicate",
  "indexmap",
@@ -64,9 +64,9 @@ dependencies = [
 
 [[package]]
 name = "aviutl2-macros"
-version = "0.56.0"
+version = "0.57.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0b232597907b9356e5020aac13af51f2ff20db4707940203e8073db871e15b8"
+checksum = "fbe3de1e8856837beb4a7bf37495f97197d602e687828f90417fb8daa7b6b7e8"
 dependencies = [
  "decimal-rs",
  "either",
@@ -79,9 +79,9 @@ dependencies = [
 
 [[package]]
 name = "aviutl2-sys"
-version = "0.56.0"
+version = "0.57.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe1d2a97385f7adb340b02aa8161a8e05110cc8972355481a6e679c93165d1d8"
+checksum = "2eddb6970c67e4a203cc54a7f5c0d51c61c2a5ebd4a9742e9bbfd2f1016d21e0"
 dependencies = [
  "windows-sys",
 ]
