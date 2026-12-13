@@ -20,7 +20,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Install Astra via mise
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
 
       - name: Build package with Astra
         run: astra release main
